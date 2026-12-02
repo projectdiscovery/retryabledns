@@ -112,7 +112,7 @@ func parseHostPort(networkResolver *NetworkResolver, r string) {
 		networkResolver.Host = host
 		networkResolver.Port = port
 	} else {
-		networkResolver.Host = r
+		networkResolver.Host = strings.TrimSuffix(strings.TrimPrefix(r, "["), "]")
 		if networkResolver.Protocol == DOT {
 			networkResolver.Port = "853"
 		} else {
