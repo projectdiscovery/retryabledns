@@ -32,6 +32,10 @@ var (
 
 	// ErrRetriesExceeded is the error returned when the max retries are exceeded
 	ErrRetriesExceeded = errors.New("could not resolve, max retries exceeded")
+
+	// ErrNoResolverLeft is returned by QueryMultipleExceptContext when every
+	// resolver of the client is excepted.
+	ErrNoResolverLeft = errors.New("no resolver left to ask")
 )
 
 var internalRangeCheckerInstance *internalRangeChecker
@@ -333,18 +337,11 @@ func (c *Client) DoContext(ctx context.Context, msg *dns.Msg) (*dns.Msg, error) 
 func (c *Client) doContext(ctx context.Context, msg *dns.Msg) (*dns.Msg, error) {
 	var resp *dns.Msg
 	var err error
-	var (
-		// negative is an answer without records awaiting confirmation by
-		// another resolver, given by the one at denier
-		negative *dns.Msg
-		denier   = -1
-		limit    = c.options.MaxRetries
-	)
-	for i := 0; i < limit; i++ {
+	for i := 0; i < c.options.MaxRetries; i++ {
 		if ctxErr := context.Cause(ctx); ctxErr != nil {
 			return nil, ctxErr
 		}
-		index, resolver := c.pickResolver(denier)
+		index, resolver, _ := c.pickResolver(nil)
 
 		resp, err = c.attempt(ctx, msg, index, resolver, i)
 		if err != nil || resp == nil {
@@ -355,20 +352,8 @@ func (c *Client) doContext(ctx context.Context, msg *dns.Msg) (*dns.Msg, error) 
 			continue
 		}
 
-		if len(resp.Answer) == 0 && c.needsConfirmation(index, denier) {
-			negative, denier = resp, index
-			if i == limit-1 && limit == c.options.MaxRetries {
-				limit++
-			}
-			continue
-		}
-
 		// In case we get a non empty answer stop retrying
 		return resp, nil
-	}
-	if negative != nil {
-		// no other resolver answered: the answer given stands
-		return negative, nil
 	}
 	// When ExitOnStatusCodes is set, suppress non-definitive trailing
 	// responses so callers can't mistake them for an answer.
@@ -598,7 +583,7 @@ func (c *Client) AXFR(host string) (*AXFRData, error) {
 
 // QueryMultiple sends a provided dns request and return the data with a specific resolver
 func (c *Client) QueryMultipleWithResolver(host string, requestTypes []uint16, resolver Resolver) (*DNSData, error) {
-	return c.queryMultiple(context.Background(), host, requestTypes, resolver)
+	return c.queryMultiple(context.Background(), host, requestTypes, resolver, nil)
 }
 
 // CAA helper function
@@ -608,16 +593,28 @@ func (c *Client) CAA(host string) (*DNSData, error) {
 
 // QueryMultiple sends a provided dns request and return the data
 func (c *Client) QueryMultiple(host string, requestTypes []uint16) (*DNSData, error) {
-	return c.queryMultiple(context.Background(), host, requestTypes, nil)
+	return c.queryMultiple(context.Background(), host, requestTypes, nil, nil)
 }
 
 // QueryMultipleContext is QueryMultiple, stopped when ctx is done.
 func (c *Client) QueryMultipleContext(ctx context.Context, host string, requestTypes []uint16) (*DNSData, error) {
-	return c.queryMultiple(ctx, host, requestTypes, nil)
+	return c.queryMultiple(ctx, host, requestTypes, nil, nil)
+}
+
+// QueryMultipleExceptContext is QueryMultipleContext asking only the
+// resolvers not listed in except, which names them as DNSData.Resolver does.
+// It gets a second opinion: a caller that got an answer it doubts, such as an
+// NXDOMAIN from one resolver of several, passes the resolvers that gave it.
+// It returns ErrNoResolverLeft when every resolver is listed.
+func (c *Client) QueryMultipleExceptContext(ctx context.Context, host string, requestTypes []uint16, except []string) (*DNSData, error) {
+	if len(except) == 0 {
+		return c.QueryMultipleContext(ctx, host, requestTypes)
+	}
+	return c.queryMultiple(ctx, host, requestTypes, nil, except)
 }
 
 // QueryMultiple sends a provided dns request and return the data
-func (c *Client) queryMultiple(ctx context.Context, host string, requestTypes []uint16, resolver Resolver) (*DNSData, error) {
+func (c *Client) queryMultiple(ctx context.Context, host string, requestTypes []uint16, resolver Resolver, except []string) (*DNSData, error) {
 	var (
 		hasResolver = resolver != nil
 		dnsdata     DNSData
@@ -697,14 +694,8 @@ func (c *Client) queryMultiple(ctx context.Context, host string, requestTypes []
 			i int
 			// nx is set when StopOnNXDomain ends the query on NXDOMAIN
 			nx bool
-			// denier is the resolver whose answer without records awaits
-			// confirmation by another, with ConfirmNegative, and
-			// denierRcode its rcode
-			denier      = -1
-			denierRcode int
-			limit       = c.options.MaxRetries
 		)
-		for i = 0; i < limit; i++ {
+		for i = 0; i < c.options.MaxRetries; i++ {
 			if ctxErr := context.Cause(ctx); ctxErr != nil {
 				return &dnsdata, ctxErr
 			}
@@ -721,7 +712,11 @@ func (c *Client) queryMultiple(ctx context.Context, host string, requestTypes []
 			if hasResolver {
 				c.nextIndex()
 			} else {
-				index, resolver = c.pickResolver(denier)
+				var ok bool
+				index, resolver, ok = c.pickResolver(except)
+				if !ok {
+					return nil, ErrNoResolverLeft
+				}
 			}
 			if r, ok := resolver.(*NetworkResolver); ok && requestType == dns.TypeAXFR {
 				client := c.clientFor(r.Protocol)
@@ -796,14 +791,6 @@ func (c *Client) queryMultiple(ctx context.Context, host string, requestTypes []
 				// see the status code without further retries polluting
 				// dnsdata.
 				if resp != nil && c.options.definitive(resp.Rcode) {
-					if c.needsConfirmation(index, denier) {
-						// one resolver's word: ask another first
-						denier, denierRcode = index, resp.Rcode
-						if i == limit-1 && limit == c.options.MaxRetries {
-							limit++
-						}
-						continue
-					}
 					nx = c.options.exitOnNX(resp.Rcode)
 					break
 				}
@@ -820,14 +807,8 @@ func (c *Client) queryMultiple(ctx context.Context, host string, requestTypes []
 				break
 			}
 		}
-		if i == limit && denier >= 0 && !dnsdata.contains() {
-			// no other resolver answered: the answer given stands
-			dnsdata.StatusCode, dnsdata.StatusCodeRaw = dns.RcodeToString[denierRcode], denierRcode
-			nx = c.options.exitOnNX(denierRcode)
-			err = nil
-		}
 		// Finished retry loop at limit, bail out
-		if i == limit && err != nil {
+		if i == c.options.MaxRetries && err != nil {
 			err = errors.Join(ErrRetriesExceeded, err)
 			break
 		}

@@ -575,85 +575,46 @@ func BenchmarkQuery(b *testing.B) {
 	b.Run("pool+skipraw", func(b *testing.B) { benchmarkQuery(b, Options{ConnectionPoolThreads: 16, SkipRaw: true}) })
 }
 
-// countingResolver answers every query with respond and counts them.
-func countingResolver(t *testing.T, respond func(*dns.Msg) *dns.Msg) (*fakeResolver, *atomic.Int32) {
-	t.Helper()
-	n := &atomic.Int32{}
-	fr := newFakeResolverFunc(t, func(req *dns.Msg) *dns.Msg {
-		n.Add(1)
-		return respond(req)
-	})
-	return fr, n
-}
-
-// TestConfirmNegative ensures one resolver that wrongly answers that a name
-// doesn't exist, or has no record, can't decide alone, while a name that
-// doesn't exist is still settled by two answers.
-func TestConfirmNegative(t *testing.T) {
+// TestQueryMultipleExcept ensures a query that excepts resolvers never asks
+// them, so a caller can get a second opinion on an answer it doubts.
+func TestQueryMultipleExcept(t *testing.T) {
 	found := fixedResponse(dns.RcodeSuccess, []dns.RR{arecord(fakeHost, "203.0.113.10")})
-	for _, liar := range []struct {
-		name    string
-		respond func(*dns.Msg) *dns.Msg
-	}{
-		{"nxdomain", fixedResponse(dns.RcodeNameError, nil)},
-		{"empty noerror", fixedResponse(dns.RcodeSuccess, nil)},
-	} {
-		t.Run(liar.name, func(t *testing.T) {
-			bad, _ := countingResolver(t, liar.respond)
-			good1, _ := countingResolver(t, found)
-			good2, _ := countingResolver(t, found)
-			client := newTestClient(t, Options{
-				BaseResolvers:     []string{bad.Addr(), good1.Addr(), good2.Addr()},
-				MaxRetries:        2,
-				Timeout:           time.Second,
-				ExitOnStatusCodes: []int{dns.RcodeSuccess, dns.RcodeNameError},
-				StopOnNXDomain:    true,
-				ConfirmNegative:   true,
-			})
-			for i := 0; i < 20; i++ {
-				data, err := client.QueryMultiple(fakeHost, []uint16{dns.TypeA})
-				require.NoError(t, err)
-				require.Equal(t, []string{"203.0.113.10"}, data.A, "query %d", i)
-			}
-			msg := new(dns.Msg)
-			msg.SetQuestion(dns.Fqdn(fakeHost), dns.TypeA)
-			for i := 0; i < 6; i++ {
-				resp, err := client.Do(msg)
-				require.NoError(t, err)
-				require.Len(t, resp.Answer, 1, "Do %d", i)
-			}
+	var liarQueries atomic.Int32
+	liar := newFakeResolverFunc(t, func(req *dns.Msg) *dns.Msg {
+		liarQueries.Add(1)
+		return fixedResponse(dns.RcodeNameError, nil)(req)
+	})
+	good1, good2 := newFakeResolverFunc(t, found), newFakeResolverFunc(t, found)
+	for _, skip := range []bool{false, true} {
+		client := newTestClient(t, Options{
+			BaseResolvers:        []string{liar.Addr(), good1.Addr(), good2.Addr()},
+			MaxRetries:           2,
+			Timeout:              time.Second,
+			ExitOnStatusCodes:    []int{dns.RcodeSuccess, dns.RcodeNameError},
+			StopOnNXDomain:       true,
+			SkipFailingResolvers: skip,
 		})
-	}
-
-	t.Run("a name that doesn't exist takes two answers", func(t *testing.T) {
-		nx1, n1 := countingResolver(t, fixedResponse(dns.RcodeNameError, nil))
-		nx2, n2 := countingResolver(t, fixedResponse(dns.RcodeNameError, nil))
-		client := newTestClient(t, Options{BaseResolvers: []string{nx1.Addr(), nx2.Addr()}, MaxRetries: 1, Timeout: time.Second, StopOnNXDomain: true, ConfirmNegative: true})
-		data, err := client.QueryMultiple(fakeHost, []uint16{dns.TypeA, dns.TypeAAAA})
-		require.NoError(t, err)
-		require.Equal(t, dns.RcodeNameError, data.StatusCodeRaw)
-		require.EqualValues(t, 1, n1.Load(), "one query each, though MaxRetries is 1")
-		require.EqualValues(t, 1, n2.Load())
-	})
-
-	t.Run("one resolver decides alone", func(t *testing.T) {
-		nx, n := countingResolver(t, fixedResponse(dns.RcodeNameError, nil))
-		client := newTestClient(t, Options{BaseResolvers: []string{nx.Addr()}, MaxRetries: 3, Timeout: time.Second, StopOnNXDomain: true, ConfirmNegative: true})
-		data, err := client.QueryMultiple(fakeHost, []uint16{dns.TypeA})
-		require.NoError(t, err)
-		require.Equal(t, dns.RcodeNameError, data.StatusCodeRaw)
-		require.EqualValues(t, 1, n.Load())
-	})
-
-	t.Run("the answer stands when no other resolver answers", func(t *testing.T) {
-		nx, _ := countingResolver(t, fixedResponse(dns.RcodeNameError, nil))
-		hole := newBlackhole(t)
-		client := newTestClient(t, Options{BaseResolvers: []string{nx.Addr(), hole.addr}, MaxRetries: 2, Timeout: 100 * time.Millisecond, StopOnNXDomain: true, ConfirmNegative: true})
-		for i := 0; i < 4; i++ {
-			data, err := client.QueryMultiple(fakeHost, []uint16{dns.TypeA, dns.TypeAAAA})
+		liarQueries.Store(0)
+		for i := 0; i < 20; i++ {
+			data, err := client.QueryMultipleExceptContext(context.Background(), fakeHost, []uint16{dns.TypeA}, []string{liar.Addr()})
 			require.NoError(t, err)
-			require.Equal(t, dns.RcodeNameError, data.StatusCodeRaw)
-			require.Equal(t, "NXDOMAIN", data.StatusCode)
+			require.Equal(t, []string{"203.0.113.10"}, data.A, "query %d", i)
+			require.NotContains(t, data.Resolver, liar.Addr())
 		}
-	})
+		require.Zero(t, liarQueries.Load(), "the excepted resolver was asked")
+
+		_, err := client.QueryMultipleExceptContext(context.Background(), fakeHost, []uint16{dns.TypeA}, []string{liar.Addr(), good1.Addr(), good2.Addr()})
+		require.ErrorIs(t, err, ErrNoResolverLeft)
+
+		// without exceptions it is QueryMultiple: the liar is asked too
+		var nx int
+		for i := 0; i < 6; i++ {
+			data, err := client.QueryMultipleExceptContext(context.Background(), fakeHost, []uint16{dns.TypeA}, nil)
+			require.NoError(t, err)
+			if data.StatusCodeRaw == dns.RcodeNameError {
+				nx++
+			}
+		}
+		require.Equal(t, 2, nx, "skip=%v", skip)
+	}
 }

@@ -1,6 +1,7 @@
 package retryabledns
 
 import (
+	"slices"
 	"sync"
 	"time"
 )
@@ -139,38 +140,35 @@ func (s *resolverState) rto() time.Duration {
 }
 
 // pickResolver returns the next resolver in turn and its index in
-// c.resolvers, other than the one at avoid when there is another (-1 avoids
-// none). With SkipFailingResolvers it passes over the resolvers cooling down
-// after failures, unless every one of them is, and lets one attempt try a
-// failing resolver once its cooldown is over.
-func (c *Client) pickResolver(avoid int) (int, Resolver) {
+// c.resolvers, passing over those listed in except, as Resolver.String gives
+// them; ok is false when every resolver is listed. With SkipFailingResolvers
+// it also passes over the resolvers cooling down after failures, unless every
+// one left is, and lets one attempt try a failing resolver once its cooldown
+// is over.
+func (c *Client) pickResolver(except []string) (index int, resolver Resolver, ok bool) {
 	n := uint32(len(c.resolvers))
-	index := c.nextIndex() % n
-	if n > 1 && int(index) == avoid {
-		index = (index + 1) % n
-	}
-	if !c.options.SkipFailingResolvers {
-		return int(index), c.resolvers[index]
+	start := c.nextIndex() % n
+	if len(except) == 0 && !c.options.SkipFailingResolvers {
+		return int(start), c.resolvers[start], true
 	}
 	now := time.Now()
+	first := -1
 	for i := uint32(0); i < n; i++ {
-		j := (index + i) % n
-		if n > 1 && int(j) == avoid {
+		j := (start + i) % n
+		if len(except) > 0 && slices.Contains(except, c.resolvers[j].String()) {
 			continue
 		}
-		if c.states[j].usable(now) {
-			return int(j), c.resolvers[j]
+		if !c.options.SkipFailingResolvers || c.states[j].usable(now) {
+			return int(j), c.resolvers[j], true
+		}
+		if first < 0 {
+			first = int(j)
 		}
 	}
-	return int(index), c.resolvers[index]
-}
-
-// needsConfirmation reports whether an answer without records from the
-// resolver at index waits for another resolver to confirm it, with
-// ConfirmNegative: when the client picks among several resolvers and none
-// gave one before. denier is the resolver that gave one already, -1 if none.
-func (c *Client) needsConfirmation(index, denier int) bool {
-	return c.options.ConfirmNegative && index >= 0 && denier < 0 && len(c.resolvers) > 1
+	if first < 0 {
+		return -1, nil, false
+	}
+	return first, c.resolvers[first], true
 }
 
 // attemptTimeout returns how long attempt number attempt of a query (0 for

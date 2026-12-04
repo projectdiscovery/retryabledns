@@ -70,18 +70,6 @@ type Options struct {
 	// RcodeSuccess breaks the loop.
 	ExitOnStatusCodes []int
 
-	// ConfirmNegative, with more than one resolver, makes an answer without
-	// records final only once another resolver gives one too, for the
-	// answers StopOnNXDomain or ExitOnStatusCodes would end a query with
-	// (NXDOMAIN, or NOERROR without the record asked for). One resolver
-	// that wrongly says a name doesn't exist then can't decide on its
-	// own, while an answer with records from the other ends the query as
-	// usual. The confirming attempt may be one more than MaxRetries; if
-	// no other resolver answers, the first answer stands. It applies to
-	// QueryMultiple, Resolve and Do, not to queries sent to a resolver
-	// the caller chose.
-	ConfirmNegative bool
-
 	// StopOnNXDomain makes NXDOMAIN final for the name (RFC 8020): the
 	// query isn't retried, and QueryMultiple doesn't ask for the record
 	// types left, since a name that doesn't exist has no records of any
