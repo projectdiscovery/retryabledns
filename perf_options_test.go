@@ -1,0 +1,412 @@
+package retryabledns
+
+import (
+	"context"
+	"errors"
+	"net"
+	"sync"
+	"sync/atomic"
+	"testing"
+	"time"
+
+	"github.com/miekg/dns"
+	"github.com/stretchr/testify/require"
+)
+
+// blackhole is a UDP resolver that reads queries and never answers.
+type blackhole struct {
+	addr    string
+	queries atomic.Int64
+}
+
+func newBlackhole(t *testing.T) *blackhole {
+	t.Helper()
+	conn, err := net.ListenPacket("udp", "127.0.0.1:0")
+	require.NoError(t, err)
+	t.Cleanup(func() { _ = conn.Close() })
+	bh := &blackhole{addr: conn.LocalAddr().String()}
+	go func() {
+		buf := make([]byte, 4096)
+		for {
+			if _, _, err := conn.ReadFrom(buf); err != nil {
+				return
+			}
+			bh.queries.Add(1)
+		}
+	}()
+	return bh
+}
+
+func newTestClient(t *testing.T, options Options) *Client {
+	t.Helper()
+	if options.MaxRetries == 0 {
+		options.MaxRetries = 1
+	}
+	client, err := NewWithOptions(options)
+	require.NoError(t, err)
+	t.Cleanup(client.Close)
+	return client
+}
+
+// TestStopOnNXDomainEndsQueryMultiple ensures NXDOMAIN ends a query of several
+// types after one query, without ExitOnStatusCodes and with a list that
+// doesn't name it.
+func TestStopOnNXDomainEndsQueryMultiple(t *testing.T) {
+	for name, exit := range map[string][]int{"legacy": nil, "success only": {dns.RcodeSuccess}} {
+		t.Run(name, func(t *testing.T) {
+			fr := newFakeResolver(t, dns.RcodeNameError)
+			client := newTestClient(t, Options{
+				BaseResolvers:     []string{fr.Addr()},
+				MaxRetries:        5,
+				ExitOnStatusCodes: exit,
+				StopOnNXDomain:    true,
+			})
+			data, err := client.QueryMultiple(fakeHost, []uint16{dns.TypeA, dns.TypeAAAA, dns.TypeMX})
+			require.NoError(t, err)
+			require.Equal(t, "NXDOMAIN", data.StatusCode)
+			require.EqualValues(t, 1, fr.Queries())
+		})
+	}
+}
+
+// TestStopOnNXDomainDo ensures Do returns an NXDOMAIN reply without retrying.
+func TestStopOnNXDomainDo(t *testing.T) {
+	fr := newFakeResolver(t, dns.RcodeNameError)
+	client := newTestClient(t, Options{BaseResolvers: []string{fr.Addr()}, MaxRetries: 5, StopOnNXDomain: true})
+	msg := new(dns.Msg)
+	msg.SetQuestion(dns.Fqdn(fakeHost), dns.TypeA)
+	resp, err := client.Do(msg)
+	require.NoError(t, err)
+	require.Equal(t, dns.RcodeNameError, resp.Rcode)
+	require.EqualValues(t, 1, fr.Queries())
+}
+
+// TestAttemptsUseNewIDs ensures every attempt of a query has its own ID, so a
+// late reply to one attempt can't be read as the reply to another.
+func TestAttemptsUseNewIDs(t *testing.T) {
+	var mu sync.Mutex
+	ids := map[uint16]struct{}{}
+	fr := newFakeResolverFunc(t, func(req *dns.Msg) *dns.Msg {
+		mu.Lock()
+		ids[req.Id] = struct{}{}
+		mu.Unlock()
+		return fixedResponse(dns.RcodeServerFailure, nil)(req)
+	})
+	client := newTestClient(t, Options{BaseResolvers: []string{fr.Addr()}, MaxRetries: 4, ExitOnStatusCodes: []int{dns.RcodeSuccess}})
+	_, _ = client.QueryMultiple(fakeHost, []uint16{dns.TypeA, dns.TypeAAAA})
+	require.EqualValues(t, 8, fr.Queries())
+	mu.Lock()
+	defer mu.Unlock()
+	require.Len(t, ids, 8)
+}
+
+func TestSkipRaw(t *testing.T) {
+	fr := newFakeResolver(t, dns.RcodeSuccess, arecord(fakeHost, "203.0.113.10"))
+	client := newTestClient(t, Options{BaseResolvers: []string{fr.Addr()}, SkipRaw: true})
+	data, err := client.QueryMultiple(fakeHost, []uint16{dns.TypeA})
+	require.NoError(t, err)
+	require.Equal(t, []string{"203.0.113.10"}, data.A)
+	require.Empty(t, data.Raw)
+	require.NotNil(t, data.RawResp)
+}
+
+// delayedResolver answers A and AAAA queries after delay.
+func delayedResolver(t *testing.T, delay time.Duration) *fakeResolver {
+	t.Helper()
+	answers := rrByQtype(map[uint16][]dns.RR{
+		dns.TypeA:    {arecord(fakeHost, "203.0.113.10")},
+		dns.TypeAAAA: {aaaarecord(fakeHost, "2001:db8::10")},
+	})
+	return newFakeResolverFunc(t, func(req *dns.Msg) *dns.Msg {
+		time.Sleep(delay)
+		return answers(req)
+	})
+}
+
+// TestParallelResolveTakesOneRoundTrip ensures ParallelResolve asks for A and
+// AAAA at the same time, and finds both.
+func TestParallelResolveTakesOneRoundTrip(t *testing.T) {
+	const delay = 150 * time.Millisecond
+	for _, parallel := range []bool{false, true} {
+		fr := delayedResolver(t, delay)
+		client := newTestClient(t, Options{BaseResolvers: []string{fr.Addr()}, ParallelResolve: parallel, Timeout: 2 * time.Second})
+		start := time.Now()
+		data, err := client.Resolve(fakeHost)
+		elapsed := time.Since(start)
+		require.NoError(t, err)
+		require.Equal(t, []string{"203.0.113.10"}, data.A)
+		require.Equal(t, []string{"2001:db8::10"}, data.AAAA)
+		if parallel {
+			require.Less(t, elapsed, 2*delay-20*time.Millisecond)
+		} else {
+			require.GreaterOrEqual(t, elapsed, 2*delay)
+		}
+	}
+}
+
+// TestParallelResolveNXDomain ensures an NXDOMAIN answer settles the lookup.
+func TestParallelResolveNXDomain(t *testing.T) {
+	fr := newFakeResolver(t, dns.RcodeNameError)
+	client := newTestClient(t, Options{
+		BaseResolvers:     []string{fr.Addr()},
+		MaxRetries:        3,
+		ExitOnStatusCodes: []int{dns.RcodeSuccess, dns.RcodeNameError},
+		ParallelResolve:   true,
+		StopOnNXDomain:    true,
+	})
+	data, err := client.Resolve(fakeHost)
+	require.NoError(t, err)
+	require.Equal(t, "NXDOMAIN", data.StatusCode)
+	require.LessOrEqual(t, fr.Queries(), int64(2))
+}
+
+// TestMergeResolve covers how ParallelResolve merges the A and AAAA answers.
+func TestMergeResolve(t *testing.T) {
+	noerror := func(records ...string) *DNSData {
+		d := &DNSData{StatusCode: "NOERROR", StatusCodeRaw: dns.RcodeSuccess}
+		for _, r := range records {
+			if net.ParseIP(r).To4() != nil {
+				d.A = append(d.A, r)
+			} else {
+				d.AAAA = append(d.AAAA, r)
+			}
+		}
+		return d
+	}
+	nxdomain := &DNSData{StatusCode: "NXDOMAIN", StatusCodeRaw: dns.RcodeNameError}
+	failed := &DNSData{}
+	errFailed := errors.Join(ErrRetriesExceeded, errors.New("i/o timeout"))
+
+	tests := []struct {
+		name       string
+		a, aaaa    *DNSData
+		aErr, xErr error
+		status     string
+		wantErr    bool
+		addrs      int
+	}{
+		{name: "both found", a: noerror("192.0.2.1"), aaaa: noerror("2001:db8::1"), status: "NOERROR", addrs: 2},
+		{name: "A found, AAAA failed", a: noerror("192.0.2.1"), aaaa: failed, xErr: errFailed, status: "NOERROR", addrs: 1},
+		{name: "A failed, AAAA found", a: failed, aErr: errFailed, aaaa: noerror("2001:db8::1"), status: "NOERROR", addrs: 1},
+		{name: "A NXDOMAIN, AAAA cancelled", a: nxdomain, aaaa: failed, xErr: context.Canceled, status: "NXDOMAIN"},
+		{name: "AAAA NXDOMAIN, A failed", a: failed, aErr: errFailed, aaaa: nxdomain, status: "NXDOMAIN"},
+		{name: "both empty", a: noerror(), aaaa: noerror(), status: "NOERROR"},
+		{name: "A empty, AAAA failed", a: noerror(), aaaa: failed, xErr: errFailed, wantErr: true},
+		{name: "A empty, AAAA all SERVFAIL", a: noerror(), aaaa: failed, wantErr: true},
+		{name: "both failed", a: failed, aErr: errFailed, aaaa: failed, xErr: errFailed, wantErr: true},
+	}
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			data, err := mergeResolve(tt.a, tt.aErr, tt.aaaa, tt.xErr)
+			require.Equal(t, tt.status, data.StatusCode)
+			require.Equal(t, tt.addrs, len(data.A)+len(data.AAAA))
+			if tt.wantErr {
+				require.Error(t, err)
+			} else {
+				require.NoError(t, err)
+			}
+		})
+	}
+}
+
+// TestQueryContextCancel ensures cancelling the context stops a query waiting
+// on a resolver that doesn't answer.
+func TestQueryContextCancel(t *testing.T) {
+	for name, pool := range map[string]int{"unpooled": 0, "pooled": 4} {
+		t.Run(name, func(t *testing.T) {
+			bh := newBlackhole(t)
+			client := newTestClient(t, Options{BaseResolvers: []string{bh.addr}, MaxRetries: 3, Timeout: 5 * time.Second, ConnectionPoolThreads: pool})
+			ctx, cancel := context.WithCancel(context.Background())
+			time.AfterFunc(50*time.Millisecond, cancel)
+			start := time.Now()
+			_, err := client.QueryMultipleContext(ctx, fakeHost, []uint16{dns.TypeA})
+			require.ErrorIs(t, err, context.Canceled)
+			require.Less(t, time.Since(start), time.Second)
+			require.EqualValues(t, 1, bh.queries.Load())
+		})
+	}
+}
+
+// TestResolveContextDeadline ensures the deadline of the context bounds a
+// parallel lookup.
+func TestResolveContextDeadline(t *testing.T) {
+	bh := newBlackhole(t)
+	client := newTestClient(t, Options{BaseResolvers: []string{bh.addr}, MaxRetries: 3, Timeout: 5 * time.Second, ParallelResolve: true})
+	ctx, cancel := context.WithTimeout(context.Background(), 100*time.Millisecond)
+	defer cancel()
+	start := time.Now()
+	data, err := client.ResolveContext(ctx, fakeHost)
+	require.ErrorIs(t, err, context.DeadlineExceeded)
+	require.Empty(t, data.StatusCode)
+	require.Less(t, time.Since(start), time.Second)
+}
+
+// TestAdaptiveTimeoutRecoversFromDrop ensures a dropped query costs the
+// resolver's retransmission timeout, not Timeout.
+func TestAdaptiveTimeoutRecoversFromDrop(t *testing.T) {
+	var dropNext atomic.Bool
+	fr := newFakeResolverFunc(t, func(req *dns.Msg) *dns.Msg {
+		if dropNext.CompareAndSwap(true, false) {
+			// the reply comes long after the client gave up on the attempt
+			time.Sleep(3 * time.Second)
+		}
+		return fixedResponse(dns.RcodeSuccess, []dns.RR{arecord(fakeHost, "203.0.113.10")})(req)
+	})
+	for _, adaptive := range []bool{true, false} {
+		client := newTestClient(t, Options{BaseResolvers: []string{fr.Addr()}, MaxRetries: 3, Timeout: 2 * time.Second, AdaptiveTimeout: adaptive})
+		for i := 0; i < 5; i++ {
+			_, err := client.QueryMultiple(fakeHost, []uint16{dns.TypeA})
+			require.NoError(t, err)
+		}
+		dropNext.Store(true)
+		start := time.Now()
+		data, err := client.QueryMultiple(fakeHost, []uint16{dns.TypeA})
+		elapsed := time.Since(start)
+		require.NoError(t, err)
+		require.Equal(t, []string{"203.0.113.10"}, data.A)
+		if adaptive {
+			require.Less(t, elapsed, MinAdaptiveTimeout+500*time.Millisecond)
+		} else {
+			require.GreaterOrEqual(t, elapsed, 2*time.Second)
+		}
+	}
+}
+
+func TestResolverStateRTO(t *testing.T) {
+	var s resolverState
+	require.Zero(t, s.rto())
+	for i := 0; i < 10; i++ {
+		s.answered(5 * time.Millisecond)
+	}
+	require.Equal(t, MinAdaptiveTimeout, s.rto())
+
+	var slow resolverState
+	for i := 0; i < 10; i++ {
+		slow.answered(400 * time.Millisecond)
+	}
+	require.GreaterOrEqual(t, slow.rto(), 400*time.Millisecond)
+
+	client := &Client{options: Options{Timeout: time.Second, AdaptiveTimeout: true}, states: []resolverState{{}}}
+	require.Equal(t, time.Second, client.attemptTimeout(0, 0), "no sample yet")
+	client.states[0].answered(5 * time.Millisecond)
+	require.Equal(t, MinAdaptiveTimeout, client.attemptTimeout(0, 0))
+	require.Equal(t, 2*MinAdaptiveTimeout, client.attemptTimeout(0, 1))
+	require.Equal(t, time.Second, client.attemptTimeout(0, 5), "capped at Timeout")
+	require.Equal(t, time.Second, client.attemptTimeout(-1, 0), "not one of the client's resolvers")
+}
+
+func TestResolverStateCooldown(t *testing.T) {
+	var s resolverState
+	now := time.Now()
+	for i := 1; i < ResolverFailureThreshold; i++ {
+		s.failed(now)
+		require.False(t, s.coolingDown(now))
+	}
+	s.failed(now)
+	require.True(t, s.coolingDown(now))
+	require.False(t, s.coolingDown(now.Add(firstCooldown)))
+	s.failed(now)
+	require.True(t, s.coolingDown(now.Add(firstCooldown)))
+	require.False(t, s.coolingDown(now.Add(2*firstCooldown)))
+	for i := 0; i < 20; i++ {
+		s.failed(now)
+	}
+	require.False(t, s.coolingDown(now.Add(MaxResolverCooldown)))
+	s.answered(time.Millisecond)
+	require.False(t, s.coolingDown(now))
+}
+
+// TestSkipFailingResolvers ensures a resolver that stops answering gets no
+// more queries once it failed ResolverFailureThreshold times in a row, while
+// one that answers with an error rcode is never skipped.
+func TestSkipFailingResolvers(t *testing.T) {
+	bh := newBlackhole(t)
+	servfail := newFakeResolver(t, dns.RcodeServerFailure)
+	good := newFakeResolver(t, dns.RcodeSuccess, arecord(fakeHost, "203.0.113.10"))
+	client := newTestClient(t, Options{
+		BaseResolvers:        []string{bh.addr, servfail.Addr(), good.Addr()},
+		MaxRetries:           3,
+		Timeout:              100 * time.Millisecond,
+		ExitOnStatusCodes:    []int{dns.RcodeSuccess, dns.RcodeNameError},
+		SkipFailingResolvers: true,
+	})
+	for i := 0; i < 20; i++ {
+		data, err := client.QueryMultiple(fakeHost, []uint16{dns.TypeA})
+		require.NoError(t, err)
+		require.Equal(t, []string{"203.0.113.10"}, data.A)
+	}
+	// one more if the test outlasts the first cooldown, which ends with a probe
+	require.GreaterOrEqual(t, bh.queries.Load(), int64(ResolverFailureThreshold))
+	require.LessOrEqual(t, bh.queries.Load(), int64(ResolverFailureThreshold+1))
+	require.Greater(t, servfail.Queries(), int64(ResolverFailureThreshold))
+}
+
+// TestSkipFailingResolversUsesAllWhenAllFail ensures a client whose resolvers
+// all fail keeps trying them.
+func TestSkipFailingResolversUsesAllWhenAllFail(t *testing.T) {
+	bh := newBlackhole(t)
+	client := newTestClient(t, Options{BaseResolvers: []string{bh.addr}, MaxRetries: 1, Timeout: 20 * time.Millisecond, SkipFailingResolvers: true})
+	for i := 0; i < 2*ResolverFailureThreshold; i++ {
+		_, err := client.QueryMultiple(fakeHost, []uint16{dns.TypeA})
+		require.Error(t, err)
+	}
+	require.EqualValues(t, 2*ResolverFailureThreshold, bh.queries.Load())
+}
+
+// TestPoolDoesNotLimitClientQueries ensures queries through a client with a
+// pool run at the same time, beyond the size of the pool.
+func TestPoolDoesNotLimitClientQueries(t *testing.T) {
+	const delay = 100 * time.Millisecond
+	fr := delayedResolver(t, delay)
+	client := newTestClient(t, Options{BaseResolvers: []string{fr.Addr()}, ConnectionPoolThreads: 2, Timeout: 2 * time.Second})
+	var wg sync.WaitGroup
+	start := time.Now()
+	for i := 0; i < 20; i++ {
+		wg.Add(1)
+		go func() {
+			defer wg.Done()
+			_, err := client.QueryMultiple(fakeHost, []uint16{dns.TypeA})
+			require.NoError(t, err)
+		}()
+	}
+	wg.Wait()
+	require.Less(t, time.Since(start), 5*delay)
+}
+
+func benchmarkQuery(b *testing.B, options Options) {
+	conn, err := net.ListenPacket("udp", "127.0.0.1:0")
+	if err != nil {
+		b.Fatal(err)
+	}
+	ready := make(chan struct{})
+	server := &dns.Server{PacketConn: conn, NotifyStartedFunc: func() { close(ready) }, Handler: dns.HandlerFunc(func(w dns.ResponseWriter, r *dns.Msg) {
+		_ = w.WriteMsg(fixedResponse(dns.RcodeSuccess, []dns.RR{arecord(fakeHost, "203.0.113.10")})(r))
+	})}
+	go func() { _ = server.ActivateAndServe() }()
+	<-ready
+	defer func() { _ = server.Shutdown() }()
+	options.BaseResolvers = []string{conn.LocalAddr().String()}
+	options.MaxRetries = 1
+	options.Timeout = 2 * time.Second
+	client, err := NewWithOptions(options)
+	if err != nil {
+		b.Fatal(err)
+	}
+	defer client.Close()
+	b.ReportAllocs()
+	b.ResetTimer()
+	b.RunParallel(func(pb *testing.PB) {
+		for pb.Next() {
+			if _, err := client.QueryMultiple(fakeHost, []uint16{dns.TypeA}); err != nil {
+				b.Error(err)
+			}
+		}
+	})
+}
+
+func BenchmarkQuery(b *testing.B) {
+	b.Run("default", func(b *testing.B) { benchmarkQuery(b, Options{}) })
+	b.Run("skipraw", func(b *testing.B) { benchmarkQuery(b, Options{SkipRaw: true}) })
+	b.Run("pool", func(b *testing.B) { benchmarkQuery(b, Options{ConnectionPoolThreads: 16}) })
+	b.Run("pool+skipraw", func(b *testing.B) { benchmarkQuery(b, Options{ConnectionPoolThreads: 16, SkipRaw: true}) })
+}

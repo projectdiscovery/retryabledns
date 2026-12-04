@@ -98,71 +98,127 @@ func TestConnPoolCloseDuringExchange(t *testing.T) {
 	require.Error(t, awaitPoolExchange(t, result).err)
 }
 
-func TestConnPoolCloseWithWaitingExchange(t *testing.T) {
-	queryReceived := make(chan struct{})
-	releaseResponse := make(chan struct{})
-	resolver := newFakeResolverFunc(t, func(msg *dns.Msg) *dns.Msg {
-		close(queryReceived)
-		<-releaseResponse
-		return fixedResponse(dns.RcodeSuccess, nil)(msg)
-	})
-	t.Cleanup(func() { close(releaseResponse) })
-	pool := testConnPool(t, resolver)
-	active := exchangeWithPool(pool, context.Background())
-
-	select {
-	case <-queryReceived:
-	case <-time.After(connPoolTestTimeout):
-		t.Fatal("resolver did not receive the active exchange")
-	}
-
-	ctx, cancel := context.WithCancel(context.Background())
-	t.Cleanup(cancel)
-	started := make(chan struct{})
-	waiting := make(chan connPoolExchangeResult, 1)
-	go func() {
-		msg := new(dns.Msg)
-		msg.SetQuestion(dns.Fqdn(fakeHost), dns.TypeA)
-		client := &dns.Client{Net: "udp", Timeout: 5 * time.Second}
-		close(started)
-		response, _, err := pool.Exchange(ctx, client, msg)
-		waiting <- connPoolExchangeResult{response: response, err: err}
-	}()
-	<-started
-	pool.Close()
-
-	require.ErrorIs(t, awaitPoolExchange(t, waiting).err, context.Canceled)
-	require.Error(t, awaitPoolExchange(t, active).err)
-	require.EqualValues(t, 1, resolver.Queries())
-}
-
-func TestConnPoolWaitingExchangeContextCancellation(t *testing.T) {
-	queryReceived := make(chan struct{})
-	releaseResponse := make(chan struct{})
+// blockingResolver starts a resolver that holds the first query until the
+// returned release is called and answers the others right away.
+func blockingResolver(t *testing.T) (resolver *fakeResolver, firstReceived <-chan struct{}, release func()) {
+	t.Helper()
+	received := make(chan struct{})
+	held := make(chan struct{})
+	var count atomicCounter
 	var releaseOnce sync.Once
-	release := func() { releaseOnce.Do(func() { close(releaseResponse) }) }
-	resolver := newFakeResolverFunc(t, func(msg *dns.Msg) *dns.Msg {
-		close(queryReceived)
-		<-releaseResponse
-		return fixedResponse(dns.RcodeSuccess, nil)(msg)
+	release = func() { releaseOnce.Do(func() { close(held) }) }
+	resolver = newFakeResolverFunc(t, func(msg *dns.Msg) *dns.Msg {
+		if count.next() == 1 {
+			close(received)
+			<-held
+		}
+		return fixedResponse(dns.RcodeSuccess, []dns.RR{arecord(fakeHost, "203.0.113.10")})(msg)
 	})
 	t.Cleanup(release)
-	pool := testConnPool(t, resolver)
-	active := exchangeWithPool(pool, context.Background())
+	return resolver, received, release
+}
 
+// TestConnPoolDoesNotLimitQueriesInFlight ensures a query doesn't wait for a
+// socket of the pool: with every socket busy it opens its own.
+func TestConnPoolDoesNotLimitQueriesInFlight(t *testing.T) {
+	resolver, firstReceived, release := blockingResolver(t)
+	pool := testConnPool(t, resolver)
+	first := exchangeWithPool(pool, context.Background())
 	select {
-	case <-queryReceived:
+	case <-firstReceived:
 	case <-time.After(connPoolTestTimeout):
-		t.Fatal("resolver did not receive the active exchange")
+		t.Fatal("resolver did not receive the first exchange")
 	}
+
+	second := awaitPoolExchange(t, exchangeWithPool(pool, context.Background()))
+	require.NoError(t, second.err)
+	require.Len(t, second.response.Answer, 1)
+
+	release()
+	require.NoError(t, awaitPoolExchange(t, first).err)
+	require.EqualValues(t, 2, resolver.Queries())
+	// a pool of one keeps one idle socket
+	require.Len(t, pool.LocalAddrs(), 1)
+}
+
+// TestConnPoolReusesSockets ensures consecutive queries go out on one socket.
+func TestConnPoolReusesSockets(t *testing.T) {
+	resolver := newFakeResolver(t, dns.RcodeSuccess, arecord(fakeHost, "203.0.113.10"))
+	pool := testConnPool(t, resolver)
+	for i := 0; i < 5; i++ {
+		require.NoError(t, awaitPoolExchange(t, exchangeWithPool(pool, context.Background())).err)
+	}
+	remotes := resolver.Remotes()
+	require.Len(t, remotes, 5)
+	for _, remote := range remotes {
+		require.Equal(t, remotes[0].String(), remote.String())
+	}
+}
+
+// TestConnPoolExchangeDeadline ensures the deadline of the context bounds an
+// exchange, and that its socket, which a late reply may still reach, isn't
+// reused.
+func TestConnPoolExchangeDeadline(t *testing.T) {
+	resolver, _, _ := blockingResolver(t)
+	pool := testConnPool(t, resolver)
 
 	ctx, cancel := context.WithTimeout(context.Background(), 50*time.Millisecond)
 	t.Cleanup(cancel)
 	result := awaitPoolExchange(t, exchangeWithPool(pool, ctx))
 	require.ErrorIs(t, result.err, context.DeadlineExceeded)
+	require.Empty(t, pool.LocalAddrs())
+}
 
-	release()
-	require.NoError(t, awaitPoolExchange(t, active).err)
+// TestConnPoolExchangeCancel ensures cancelling the context, which sets no
+// deadline, interrupts an exchange waiting for its reply.
+func TestConnPoolExchangeCancel(t *testing.T) {
+	resolver, firstReceived, _ := blockingResolver(t)
+	pool := testConnPool(t, resolver)
+
+	ctx, cancel := context.WithCancel(context.Background())
+	t.Cleanup(cancel)
+	result := exchangeWithPool(pool, ctx)
+	<-firstReceived
+	cancel()
+	require.ErrorIs(t, awaitPoolExchange(t, result).err, context.Canceled)
+	require.Empty(t, pool.LocalAddrs())
+}
+
+// TestConnPoolCloseInterruptsExchanges ensures Close fails the exchanges in
+// flight and the ones after it, which send nothing.
+func TestConnPoolCloseInterruptsExchanges(t *testing.T) {
+	resolver, firstReceived, _ := blockingResolver(t)
+	pool := testConnPool(t, resolver)
+	active := exchangeWithPool(pool, context.Background())
+	<-firstReceived
+
+	pool.Close()
+	require.Error(t, awaitPoolExchange(t, active).err)
+	require.ErrorIs(t, awaitPoolExchange(t, exchangeWithPool(pool, context.Background())).err, context.Canceled)
+	require.EqualValues(t, 1, resolver.Queries())
+}
+
+// TestConnPoolKeepsAtMostSizeIdle ensures a burst of queries leaves no more
+// idle sockets than the size of the pool.
+func TestConnPoolKeepsAtMostSizeIdle(t *testing.T) {
+	resolver := newFakeResolverFunc(t, func(msg *dns.Msg) *dns.Msg {
+		time.Sleep(20 * time.Millisecond)
+		return fixedResponse(dns.RcodeSuccess, nil)(msg)
+	})
+	host, port, err := net.SplitHostPort(resolver.Addr())
+	require.NoError(t, err)
+	pool, err := NewConnPool(NetworkResolver{Protocol: UDP, Host: host, Port: port}, 2)
+	require.NoError(t, err)
+	t.Cleanup(pool.Close)
+
+	results := make([]<-chan connPoolExchangeResult, 10)
+	for i := range results {
+		results[i] = exchangeWithPool(pool, context.Background())
+	}
+	for _, result := range results {
+		require.NoError(t, awaitPoolExchange(t, result).err)
+	}
+	require.Len(t, pool.LocalAddrs(), 2)
 }
 
 func TestConnPoolRepeatedClose(t *testing.T) {
