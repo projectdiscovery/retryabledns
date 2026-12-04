@@ -277,26 +277,26 @@ func TestResolverStateRTO(t *testing.T) {
 	var s resolverState
 	require.Zero(t, s.rto())
 	for i := 0; i < 10; i++ {
-		s.answered(5 * time.Millisecond)
+		s.answered(5 * time.Millisecond, time.Now())
 	}
 	require.Equal(t, MinAdaptiveTimeout, s.rto())
 
 	var slow resolverState
 	for i := 0; i < 10; i++ {
-		slow.answered(400 * time.Millisecond)
+		slow.answered(400 * time.Millisecond, time.Now())
 	}
 	require.GreaterOrEqual(t, slow.rto(), 400*time.Millisecond)
 
 	client := &Client{options: Options{Timeout: time.Second, MaxRetries: 3, AdaptiveTimeout: true}, states: []resolverState{{}}}
 	require.Equal(t, time.Second, client.attemptTimeout(0, 0), "no sample yet")
-	client.states[0].answered(5 * time.Millisecond)
+	client.states[0].answered(5 * time.Millisecond, time.Now())
 	require.Equal(t, MinAdaptiveTimeout, client.attemptTimeout(0, 0))
 	require.Equal(t, 2*MinAdaptiveTimeout, client.attemptTimeout(0, 1))
 	require.Equal(t, time.Second, client.attemptTimeout(0, 2), "the last attempt waits Timeout")
 	require.Equal(t, time.Second, client.attemptTimeout(-1, 0), "not one of the client's resolvers")
 
 	single := &Client{options: Options{Timeout: time.Second, MaxRetries: 1, AdaptiveTimeout: true}, states: []resolverState{{}}}
-	single.states[0].answered(5 * time.Millisecond)
+	single.states[0].answered(5 * time.Millisecond, time.Now())
 	require.Equal(t, time.Second, single.attemptTimeout(0, 0), "a query's only attempt waits Timeout")
 }
 
@@ -304,13 +304,13 @@ func TestResolverStateRTO(t *testing.T) {
 // timeout until the resolver answers again.
 func TestResolverStateBackoff(t *testing.T) {
 	var s resolverState
-	s.answered(5 * time.Millisecond)
+	s.answered(5 * time.Millisecond, time.Now())
 	now := time.Now()
 	s.failed(now, now)
 	require.Equal(t, 2*MinAdaptiveTimeout, s.rto())
 	s.failed(now, now)
 	require.Equal(t, 4*MinAdaptiveTimeout, s.rto())
-	s.answered(5 * time.Millisecond)
+	s.answered(5 * time.Millisecond, time.Now())
 	require.Equal(t, MinAdaptiveTimeout, s.rto())
 }
 
@@ -343,9 +343,30 @@ func TestResolverStateCooldown(t *testing.T) {
 	s.released(later)
 	require.True(t, s.usable(later), "a cancelled try lets the next attempt try")
 
-	s.answered(time.Millisecond)
+	s.answered(time.Millisecond, later)
 	require.True(t, s.usable(later))
 	require.True(t, s.usable(later), "answered: no longer failing")
+
+	t.Run("a resolver that keeps failing after answering is skipped for longer", func(t *testing.T) {
+		// it answered the try after its second cooldown, and fails again
+		for i := 0; i < ResolverFailureThreshold; i++ {
+			s.failed(later, later)
+		}
+		require.False(t, s.usable(later.Add(4*firstCooldown-time.Millisecond)), "the third cooldown in a row")
+		later = later.Add(4 * firstCooldown)
+		require.True(t, s.usable(later))
+		s.answered(time.Millisecond, later)
+
+		// healthy for MaxResolverCooldown: the next cooldown is the first
+		later = later.Add(MaxResolverCooldown)
+		for i := 0; i < ResolverFailureThreshold; i++ {
+			s.failed(later, later)
+		}
+		require.False(t, s.usable(later.Add(firstCooldown-time.Millisecond)))
+		later = later.Add(firstCooldown)
+		require.True(t, s.usable(later), "starts over at the first cooldown")
+		s.answered(time.Millisecond, later)
+	})
 
 	for i := 0; i < 20; i++ {
 		s.failed(later, later)

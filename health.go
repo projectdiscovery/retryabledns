@@ -39,9 +39,15 @@ type resolverState struct {
 	// fails counts the attempts in a row that got no response.
 	fails int
 	// failing is set once fails reaches ResolverFailureThreshold, until the
-	// resolver answers again. level is the number of cooldowns since.
-	failing bool
-	level   int
+	// resolver answers again. level is the number of cooldowns in a row,
+	// each twice as long as the one before: an answer ends a cooldown but
+	// keeps level, so a resolver that answers a little and drops the rest,
+	// as a rate-limited one does, is skipped for longer each time.
+	// recovered is when it last answered after a cooldown; once it has
+	// stayed healthy for MaxResolverCooldown since, level starts over.
+	failing   bool
+	level     int
+	recovered time.Time
 	// cooldownUntil is when a failing resolver may be tried again, and since
 	// is when its last cooldown began: attempts sent before it were in
 	// flight when it began, so their failures are already accounted for.
@@ -55,11 +61,14 @@ type resolverState struct {
 // the timeout itself well before it.
 const maxBackoff = 6
 
-// answered records a response that took rtt.
-func (s *resolverState) answered(rtt time.Duration) {
+// answered records a response, at now, that took rtt.
+func (s *resolverState) answered(rtt time.Duration, now time.Time) {
 	s.mu.Lock()
 	defer s.mu.Unlock()
-	s.fails, s.backoff, s.level = 0, 0, 0
+	if s.failing {
+		s.recovered = now
+	}
+	s.fails, s.backoff = 0, 0
 	s.failing = false
 	s.cooldownUntil, s.probeStart = time.Time{}, time.Time{}
 	if s.srtt == 0 {
@@ -91,6 +100,10 @@ func (s *resolverState) failed(started, now time.Time) {
 		return
 	}
 	// the threshold is reached, or the attempt after a cooldown failed too
+	if !s.failing && now.Sub(s.recovered) >= MaxResolverCooldown {
+		// healthy for a while since the last cooldowns: start over
+		s.level = 0
+	}
 	s.failing = true
 	s.cooldownUntil = now.Add(min(firstCooldown<<min(s.level, 5), MaxResolverCooldown))
 	s.since = now
@@ -205,7 +218,7 @@ func (c *Client) recordAttempt(index int, gotResponse bool, started time.Time, c
 	now := time.Now()
 	switch {
 	case gotResponse:
-		c.states[index].answered(now.Sub(started))
+		c.states[index].answered(now.Sub(started), now)
 	case callerDone:
 		c.states[index].released(started)
 	default:
