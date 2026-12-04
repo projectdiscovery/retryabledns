@@ -30,18 +30,37 @@ type resolverState struct {
 	// srtt and rttvar are the smoothed response time and its variation, as
 	// in RFC 6298; srtt is 0 until the resolver answers.
 	srtt, rttvar time.Duration
+	// backoff doubles the retransmission timeout for each attempt that timed
+	// out since the last response, as RFC 6298 (5.5) does, so a resolver
+	// that became slower than its timeout is waited for long enough to be
+	// measured again.
+	backoff int
 	// fails counts the attempts in a row that got no response.
 	fails int
-	// cooldownUntil is when a failing resolver may be used again.
-	cooldownUntil time.Time
+	// failing is set once fails reaches ResolverFailureThreshold, until the
+	// resolver answers again. level is the number of cooldowns since.
+	failing bool
+	level   int
+	// cooldownUntil is when a failing resolver may be tried again, and since
+	// is when its last cooldown began: attempts sent before it were in
+	// flight when it began, so their failures are already accounted for.
+	cooldownUntil, since time.Time
+	// probeStart is when the one attempt that tries a failing resolver after
+	// its cooldown was sent; zero when none is in flight.
+	probeStart time.Time
 }
+
+// maxBackoff caps the doublings of the retransmission timeout; Timeout caps
+// the timeout itself well before it.
+const maxBackoff = 6
 
 // answered records a response that took rtt.
 func (s *resolverState) answered(rtt time.Duration) {
 	s.mu.Lock()
 	defer s.mu.Unlock()
-	s.fails = 0
-	s.cooldownUntil = time.Time{}
+	s.fails, s.backoff, s.level = 0, 0, 0
+	s.failing = false
+	s.cooldownUntil, s.probeStart = time.Time{}, time.Time{}
 	if s.srtt == 0 {
 		s.srtt, s.rttvar = rtt, rtt/2
 		return
@@ -54,44 +73,75 @@ func (s *resolverState) answered(rtt time.Duration) {
 	s.srtt = (7*s.srtt + rtt) / 8
 }
 
-// failed records an attempt that got no response.
-func (s *resolverState) failed(now time.Time) {
+// failed records an attempt sent at started that got no response by now.
+func (s *resolverState) failed(started, now time.Time) {
 	s.mu.Lock()
 	defer s.mu.Unlock()
-	s.fails++
-	if s.fails < ResolverFailureThreshold {
+	if started.Before(s.since) {
+		// in flight when the last cooldown began, whose failures it is part of
 		return
 	}
-	cooldown := MaxResolverCooldown
-	if shift := s.fails - ResolverFailureThreshold; shift < 5 {
-		cooldown = min(firstCooldown<<shift, MaxResolverCooldown)
+	s.backoff = min(s.backoff+1, maxBackoff)
+	if !s.probeStart.IsZero() && !started.Before(s.probeStart) {
+		s.probeStart = time.Time{}
 	}
-	s.cooldownUntil = now.Add(cooldown)
+	s.fails++
+	if !s.failing && s.fails < ResolverFailureThreshold {
+		return
+	}
+	// the threshold is reached, or the attempt after a cooldown failed too
+	s.failing = true
+	s.cooldownUntil = now.Add(min(firstCooldown<<min(s.level, 5), MaxResolverCooldown))
+	s.since = now
+	s.level++
 }
 
-// coolingDown reports whether the resolver failed recently enough to be
-// skipped at now.
-func (s *resolverState) coolingDown(now time.Time) bool {
+// released records that the attempt sent at started ended without saying
+// anything about the resolver, because its caller gave up on it.
+func (s *resolverState) released(started time.Time) {
 	s.mu.Lock()
 	defer s.mu.Unlock()
-	return now.Before(s.cooldownUntil)
+	if !s.probeStart.IsZero() && !started.Before(s.probeStart) {
+		s.probeStart = time.Time{}
+	}
+}
+
+// usable reports whether an attempt may be sent to the resolver at now. A
+// failing resolver is skipped during its cooldown; after it, one attempt is
+// let through to try it while the others still skip it.
+func (s *resolverState) usable(now time.Time) bool {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	if !s.failing {
+		return true
+	}
+	if now.Before(s.cooldownUntil) {
+		return false
+	}
+	if !s.probeStart.IsZero() && now.Sub(s.probeStart) < MaxResolverCooldown {
+		return false
+	}
+	s.probeStart = now
+	return true
 }
 
 // rto returns the retransmission timeout of the resolver: its smoothed
-// response time plus four times its variation, at least MinAdaptiveTimeout.
-// It is 0 until the resolver answers.
+// response time plus four times its variation, at least MinAdaptiveTimeout,
+// doubled for each attempt that timed out since its last response. It is 0
+// until the resolver answers.
 func (s *resolverState) rto() time.Duration {
 	s.mu.Lock()
 	defer s.mu.Unlock()
 	if s.srtt == 0 {
 		return 0
 	}
-	return max(s.srtt+4*s.rttvar, MinAdaptiveTimeout)
+	return max(s.srtt+4*s.rttvar, MinAdaptiveTimeout) << s.backoff
 }
 
 // pickResolver returns the next resolver in turn and its index in
 // c.resolvers. With SkipFailingResolvers it passes over the resolvers cooling
-// down after failures, unless every one of them is.
+// down after failures, unless every one of them is, and lets one attempt try a
+// failing resolver once its cooldown is over.
 func (c *Client) pickResolver() (int, Resolver) {
 	n := uint32(len(c.resolvers))
 	index := c.nextIndex() % n
@@ -101,7 +151,7 @@ func (c *Client) pickResolver() (int, Resolver) {
 	now := time.Now()
 	for i := uint32(0); i < n; i++ {
 		j := (index + i) % n
-		if !c.states[j].coolingDown(now) {
+		if c.states[j].usable(now) {
 			return int(j), c.resolvers[j]
 		}
 	}
@@ -110,13 +160,16 @@ func (c *Client) pickResolver() (int, Resolver) {
 
 // attemptTimeout returns how long attempt number attempt of a query (0 for
 // the first) waits for the resolver at index in c.resolvers, -1 for one that
-// isn't.
+// isn't. Earlier attempts wait the resolver's retransmission timeout, doubled
+// per attempt; the last one waits Timeout.
 func (c *Client) attemptTimeout(index, attempt int) time.Duration {
 	limit := c.options.Timeout
 	if limit <= 0 {
 		limit = defaultTimeout
 	}
-	if !c.options.AdaptiveTimeout || index < 0 {
+	if !c.options.AdaptiveTimeout || index < 0 || attempt >= c.options.MaxRetries-1 {
+		// the last attempt of a query waits the whole Timeout, so a resolver
+		// that became slower than its estimate still answers and is measured
 		return limit
 	}
 	timeout := c.states[index].rto()
@@ -129,18 +182,20 @@ func (c *Client) attemptTimeout(index, attempt int) time.Duration {
 	return min(timeout, limit)
 }
 
-// recordAttempt records the outcome of an attempt sent to the resolver at
-// index in c.resolvers, -1 for one that isn't: a response that took rtt, or
-// err when there was none. An attempt the caller cancelled says nothing about
-// the resolver.
-func (c *Client) recordAttempt(index int, gotResponse bool, rtt time.Duration, callerDone bool) {
+// recordAttempt records the outcome of an attempt sent at started to the
+// resolver at index in c.resolvers, -1 for one that isn't: whether it got a
+// response. An attempt the caller cancelled says nothing about the resolver.
+func (c *Client) recordAttempt(index int, gotResponse bool, started time.Time, callerDone bool) {
 	if index < 0 || c.states == nil {
 		return
 	}
+	now := time.Now()
 	switch {
 	case gotResponse:
-		c.states[index].answered(rtt)
-	case !callerDone:
-		c.states[index].failed(time.Now())
+		c.states[index].answered(now.Sub(started))
+	case callerDone:
+		c.states[index].released(started)
+	default:
+		c.states[index].failed(started, now)
 	}
 }

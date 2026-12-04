@@ -55,11 +55,14 @@ type Client struct {
 	// Proxy is set.
 	udpClient   *dns.Client
 	udpConnPool mapsutil.SyncLockMap[string, *ConnPool]
-	tcpClient   *dns.Client
-	dohClient   *doh.Client
-	dotClient   *dns.Client
-	proxyDialer proxy.ContextDialer
-	knownHosts  map[string][]string
+	// udpPoolClient dials the sockets of the pools: as udpClient, but on an
+	// ephemeral local port, since several sockets of a pool are open at once.
+	udpPoolClient *dns.Client
+	tcpClient     *dns.Client
+	dohClient     *doh.Client
+	dotClient     *dns.Client
+	proxyDialer   proxy.ContextDialer
+	knownHosts    map[string][]string
 	// states holds, for each resolver, how fast it answers and whether it
 	// is failing; set with AdaptiveTimeout or SkipFailingResolvers.
 	states []resolverState
@@ -116,14 +119,23 @@ func NewWithOptions(options Options) (*Client, error) {
 		Dialer:  dotDialer,
 	}
 
+	udpPoolClient := udpClient
+	if options.LocalAddrIP != nil && options.LocalAddrPort != 0 {
+		udpPoolClient = &dns.Client{
+			Timeout: options.Timeout,
+			Dialer:  &net.Dialer{LocalAddr: &net.UDPAddr{IP: options.LocalAddrIP}},
+		}
+	}
+
 	client := Client{
-		options:    options,
-		resolvers:  parsedBaseResolvers,
-		udpClient:  udpClient,
-		tcpClient:  tcpClient,
-		dohClient:  dohClient,
-		dotClient:  dotClient,
-		knownHosts: knownHosts,
+		options:       options,
+		resolvers:     parsedBaseResolvers,
+		udpClient:     udpClient,
+		udpPoolClient: udpPoolClient,
+		tcpClient:     tcpClient,
+		dohClient:     dohClient,
+		dotClient:     dotClient,
+		knownHosts:    knownHosts,
 	}
 	if options.AdaptiveTimeout || options.SkipFailingResolvers {
 		client.states = make([]resolverState, len(parsedBaseResolvers))
@@ -305,8 +317,20 @@ func (c *Client) Do(msg *dns.Msg) (*dns.Msg, error) {
 	return c.DoContext(context.Background(), msg)
 }
 
-// DoContext is Do, stopped when ctx is done.
+// DoContext is Do, stopped when ctx is done. It leaves msg as it is, so one
+// message can be sent by several goroutines at once; the response carries the
+// ID of msg.
 func (c *Client) DoContext(ctx context.Context, msg *dns.Msg) (*dns.Msg, error) {
+	id := msg.Id
+	resp, err := c.doContext(ctx, msg.Copy())
+	if resp != nil {
+		resp.Id = id
+	}
+	return resp, err
+}
+
+// doContext is DoContext on a message of its own, whose ID each attempt sets.
+func (c *Client) doContext(ctx context.Context, msg *dns.Msg) (*dns.Msg, error) {
 	var resp *dns.Msg
 	var err error
 	for i := 0; i < c.options.MaxRetries; i++ {
@@ -356,7 +380,7 @@ func (c *Client) attempt(ctx context.Context, msg *dns.Msg, index int, resolver 
 	}
 	start := time.Now()
 	resp, err := c.query(attemptCtx, msg, resolver)
-	c.recordAttempt(index, err == nil && resp != nil, time.Since(start), ctx.Err() != nil)
+	c.recordAttempt(index, err == nil && resp != nil, start, ctx.Err() != nil)
 	return resp, err
 }
 
@@ -390,7 +414,7 @@ func (c *Client) exchange(ctx context.Context, msg *dns.Msg, protocol Protocol, 
 	// connection of its own.
 	if client == c.udpClient {
 		if pool, ok := c.udpConnPool.Get(addr); ok {
-			resp, _, err := pool.Exchange(ctx, client, msg)
+			resp, _, err := pool.Exchange(ctx, c.udpPoolClient, msg)
 			return resp, err
 		}
 	}
@@ -410,7 +434,13 @@ func exchangeConn(ctx context.Context, client *dns.Client, msg *dns.Msg, conn *d
 	// dns.Client takes only the deadline of ctx, not its cancellation
 	stop := func() bool { return true }
 	if ctx.Done() != nil {
-		stop = context.AfterFunc(ctx, func() { _ = conn.SetDeadline(time.Unix(1, 0)) })
+		// dns.Client sets its own deadlines once it starts, which can
+		// overwrite a deadline set here first, so the socket is closed too.
+		// Once this ran, stop returns false and the socket is not reused.
+		stop = context.AfterFunc(ctx, func() {
+			_ = conn.SetDeadline(time.Unix(1, 0))
+			_ = conn.Close()
+		})
 	}
 	resp, _, err = client.ExchangeWithConnContext(ctx, msg, conn)
 	reusable = stop()
@@ -807,7 +837,9 @@ func (c *Client) QueryParallel(host string, requestType uint16, resolvers []stri
 			dnsdata.Timestamp = time.Now()
 			dnsdata.Resolver = append(dnsdata.Resolver, resolver)
 			dnsdata.RawResp = resp
-			dnsdata.Raw = resp.String()
+			if !c.options.SkipRaw {
+				dnsdata.Raw = resp.String()
+			}
 			dnsdata.dedupe()
 		}(resolver, &dnsdata)
 	}

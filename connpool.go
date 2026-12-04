@@ -34,7 +34,9 @@ func NewConnPool(resolver NetworkResolver, poolSize int) (*ConnPool, error) {
 	}, nil
 }
 
-// LocalAddrs returns the local addresses of the open sockets of the pool.
+// LocalAddrs returns the local addresses of the sockets the pool has open at
+// the moment, idle or in use. Sockets are opened as queries need them, so it
+// is empty before the first query.
 func (cp *ConnPool) LocalAddrs() []*net.UDPAddr {
 	cp.mu.Lock()
 	defer cp.mu.Unlock()

@@ -38,7 +38,9 @@ type Options struct {
 	// sockets to each UDP resolver instead of opening one per query: up to
 	// this many idle sockets per resolver are kept for the next queries. A
 	// query that finds none idle opens its own, so the pool never limits
-	// the queries in flight. Not used with Proxy.
+	// the queries in flight, nor the sockets open while they run. Pool
+	// sockets bind LocalAddrIP on an ephemeral port, never LocalAddrPort,
+	// since several are open at once. Not used with Proxy.
 	ConnectionPoolThreads int
 	MaxPerCNAMEFollows    int
 

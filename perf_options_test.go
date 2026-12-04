@@ -3,6 +3,7 @@ package retryabledns
 import (
 	"context"
 	"errors"
+	"fmt"
 	"net"
 	"sync"
 	"sync/atomic"
@@ -286,34 +287,197 @@ func TestResolverStateRTO(t *testing.T) {
 	}
 	require.GreaterOrEqual(t, slow.rto(), 400*time.Millisecond)
 
-	client := &Client{options: Options{Timeout: time.Second, AdaptiveTimeout: true}, states: []resolverState{{}}}
+	client := &Client{options: Options{Timeout: time.Second, MaxRetries: 3, AdaptiveTimeout: true}, states: []resolverState{{}}}
 	require.Equal(t, time.Second, client.attemptTimeout(0, 0), "no sample yet")
 	client.states[0].answered(5 * time.Millisecond)
 	require.Equal(t, MinAdaptiveTimeout, client.attemptTimeout(0, 0))
 	require.Equal(t, 2*MinAdaptiveTimeout, client.attemptTimeout(0, 1))
-	require.Equal(t, time.Second, client.attemptTimeout(0, 5), "capped at Timeout")
+	require.Equal(t, time.Second, client.attemptTimeout(0, 2), "the last attempt waits Timeout")
 	require.Equal(t, time.Second, client.attemptTimeout(-1, 0), "not one of the client's resolvers")
+
+	single := &Client{options: Options{Timeout: time.Second, MaxRetries: 1, AdaptiveTimeout: true}, states: []resolverState{{}}}
+	single.states[0].answered(5 * time.Millisecond)
+	require.Equal(t, time.Second, single.attemptTimeout(0, 0), "a query's only attempt waits Timeout")
+}
+
+// TestResolverStateBackoff ensures a timeout doubles the retransmission
+// timeout until the resolver answers again.
+func TestResolverStateBackoff(t *testing.T) {
+	var s resolverState
+	s.answered(5 * time.Millisecond)
+	now := time.Now()
+	s.failed(now, now)
+	require.Equal(t, 2*MinAdaptiveTimeout, s.rto())
+	s.failed(now, now)
+	require.Equal(t, 4*MinAdaptiveTimeout, s.rto())
+	s.answered(5 * time.Millisecond)
+	require.Equal(t, MinAdaptiveTimeout, s.rto())
 }
 
 func TestResolverStateCooldown(t *testing.T) {
 	var s resolverState
 	now := time.Now()
 	for i := 1; i < ResolverFailureThreshold; i++ {
-		s.failed(now)
-		require.False(t, s.coolingDown(now))
+		s.failed(now, now)
+		require.True(t, s.usable(now))
 	}
-	s.failed(now)
-	require.True(t, s.coolingDown(now))
-	require.False(t, s.coolingDown(now.Add(firstCooldown)))
-	s.failed(now)
-	require.True(t, s.coolingDown(now.Add(firstCooldown)))
-	require.False(t, s.coolingDown(now.Add(2*firstCooldown)))
-	for i := 0; i < 20; i++ {
-		s.failed(now)
-	}
-	require.False(t, s.coolingDown(now.Add(MaxResolverCooldown)))
+	s.failed(now, now)
+	require.False(t, s.usable(now))
+
+	t.Run("attempts in flight when the cooldown began don't extend it", func(t *testing.T) {
+		for i := 0; i < 50; i++ {
+			s.failed(now.Add(-time.Millisecond), now)
+		}
+		require.False(t, s.usable(now.Add(firstCooldown-time.Millisecond)))
+	})
+
+	later := now.Add(firstCooldown)
+	require.True(t, s.usable(later), "one attempt tries it after the cooldown")
+	require.False(t, s.usable(later), "the others keep skipping it while that one runs")
+
+	s.failed(later, later)
+	require.False(t, s.usable(later.Add(firstCooldown)), "the try failed: the next cooldown is twice as long")
+	later = later.Add(2 * firstCooldown)
+	require.True(t, s.usable(later))
+
+	s.released(later)
+	require.True(t, s.usable(later), "a cancelled try lets the next attempt try")
+
 	s.answered(time.Millisecond)
-	require.False(t, s.coolingDown(now))
+	require.True(t, s.usable(later))
+	require.True(t, s.usable(later), "answered: no longer failing")
+
+	for i := 0; i < 20; i++ {
+		s.failed(later, later)
+		later = later.Add(MaxResolverCooldown)
+		s.usable(later)
+	}
+	require.False(t, s.usable(later.Add(MaxResolverCooldown-time.Second)), "cooldowns stop growing at MaxResolverCooldown")
+	require.True(t, s.usable(later.Add(MaxResolverCooldown)))
+}
+
+// TestAdaptiveTimeoutFollowsSlowerResolver ensures a resolver that becomes
+// slower than its measured timeout is still answered and measured again,
+// rather than timing out on every query from then on.
+func TestAdaptiveTimeoutFollowsSlowerResolver(t *testing.T) {
+	for _, retries := range []int{1, 2} {
+		var slow atomic.Bool
+		fr := newFakeResolverFunc(t, func(req *dns.Msg) *dns.Msg {
+			if slow.Load() {
+				time.Sleep(600 * time.Millisecond)
+			}
+			return fixedResponse(dns.RcodeSuccess, []dns.RR{arecord(fakeHost, "203.0.113.10")})(req)
+		})
+		client := newTestClient(t, Options{BaseResolvers: []string{fr.Addr()}, MaxRetries: retries, Timeout: 2 * time.Second, AdaptiveTimeout: true})
+		for i := 0; i < 10; i++ {
+			_, err := client.QueryMultiple(fakeHost, []uint16{dns.TypeA})
+			require.NoError(t, err)
+		}
+		slow.Store(true)
+		for i := 0; i < 4; i++ {
+			_, err := client.QueryMultiple(fakeHost, []uint16{dns.TypeA})
+			require.NoError(t, err, "MaxRetries %d, query %d", retries, i)
+		}
+		require.GreaterOrEqual(t, client.states[0].rto(), 600*time.Millisecond)
+	}
+}
+
+// TestDoLeavesMessageAlone ensures Do doesn't change the message it is given,
+// so goroutines can send one message at once, and that the response carries
+// its ID.
+func TestDoLeavesMessageAlone(t *testing.T) {
+	fr := newFakeResolver(t, dns.RcodeSuccess, arecord(fakeHost, "203.0.113.10"))
+	client := newTestClient(t, Options{BaseResolvers: []string{fr.Addr()}, MaxRetries: 2, Timeout: time.Second})
+	msg := new(dns.Msg)
+	msg.SetQuestion(dns.Fqdn(fakeHost), dns.TypeA)
+	id := msg.Id
+	var wg sync.WaitGroup
+	errs := make([]error, 50)
+	for i := range errs {
+		wg.Add(1)
+		go func() {
+			defer wg.Done()
+			resp, err := client.Do(msg)
+			if err == nil && resp.Id != id {
+				err = fmt.Errorf("response id %d, want %d", resp.Id, id)
+			}
+			errs[i] = err
+		}()
+	}
+	wg.Wait()
+	for _, err := range errs {
+		require.NoError(t, err)
+	}
+	require.Equal(t, id, msg.Id)
+}
+
+// slowDeadlineConn delays SetWriteDeadline, which dns.Client calls before it
+// writes: the window in which a cancel arrives after exchangeConn registered
+// for it but before dns.Client set its own deadlines.
+type slowDeadlineConn struct {
+	*net.UDPConn
+	once    sync.Once
+	entered chan struct{}
+}
+
+func (c *slowDeadlineConn) SetWriteDeadline(t time.Time) error {
+	c.once.Do(func() { close(c.entered) })
+	time.Sleep(50 * time.Millisecond)
+	return c.UDPConn.SetWriteDeadline(t)
+}
+
+// TestExchangeCancelBeforeDeadlines ensures a cancel that arrives before
+// dns.Client sets its deadlines still ends the exchange.
+func TestExchangeCancelBeforeDeadlines(t *testing.T) {
+	raddr, err := net.ResolveUDPAddr("udp", newBlackhole(t).addr)
+	require.NoError(t, err)
+	udp, err := net.DialUDP("udp", nil, raddr)
+	require.NoError(t, err)
+	defer func() { _ = udp.Close() }()
+	wrapped := &slowDeadlineConn{UDPConn: udp, entered: make(chan struct{})}
+
+	msg := new(dns.Msg)
+	msg.SetQuestion(dns.Fqdn(fakeHost), dns.TypeA)
+	ctx, cancel := context.WithCancel(context.Background())
+	go func() {
+		<-wrapped.entered
+		cancel()
+	}()
+	start := time.Now()
+	_, reusable, err := exchangeConn(ctx, &dns.Client{Net: "udp", Timeout: 2 * time.Second}, msg, &dns.Conn{Conn: wrapped})
+	require.ErrorIs(t, err, context.Canceled)
+	require.False(t, reusable)
+	require.Less(t, time.Since(start), 500*time.Millisecond)
+}
+
+// TestPoolWithLocalAddrPort ensures pooled queries don't compete for a fixed
+// local port: pool sockets bind LocalAddrIP on ports of their own.
+func TestPoolWithLocalAddrPort(t *testing.T) {
+	fr := delayedResolver(t, 50*time.Millisecond)
+	l, err := net.ListenPacket("udp", "127.0.0.1:0")
+	require.NoError(t, err)
+	port := l.LocalAddr().(*net.UDPAddr).Port
+	require.NoError(t, l.Close())
+	client := newTestClient(t, Options{
+		BaseResolvers:         []string{fr.Addr()},
+		Timeout:               time.Second,
+		ConnectionPoolThreads: 4,
+		LocalAddrIP:           net.ParseIP("127.0.0.1"),
+		LocalAddrPort:         uint16(port),
+	})
+	var wg sync.WaitGroup
+	errs := make([]error, 8)
+	for i := range errs {
+		wg.Add(1)
+		go func() {
+			defer wg.Done()
+			_, errs[i] = client.QueryMultiple(fakeHost, []uint16{dns.TypeA})
+		}()
+	}
+	wg.Wait()
+	for _, err := range errs {
+		require.NoError(t, err)
+	}
 }
 
 // TestSkipFailingResolvers ensures a resolver that stops answering gets no
