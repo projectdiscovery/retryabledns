@@ -2,6 +2,7 @@ package doh
 
 import (
 	"bytes"
+	"context"
 	"encoding/base64"
 	"encoding/json"
 	"errors"
@@ -80,6 +81,11 @@ func (c *Client) QueryWithDOH(method Method, r Resolver, name string, question u
 }
 
 func (c *Client) QueryWithDOHMsg(method Method, r Resolver, msg *dns.Msg) (*dns.Msg, error) {
+	return c.QueryWithDOHMsgContext(context.Background(), method, r, msg)
+}
+
+// QueryWithDOHMsgContext is QueryWithDOHMsg, stopped when ctx is done.
+func (c *Client) QueryWithDOHMsgContext(ctx context.Context, method Method, r Resolver, msg *dns.Msg) (*dns.Msg, error) {
 	packedMsg, err := msg.Pack()
 	if err != nil {
 		return nil, err
@@ -97,7 +103,7 @@ func (c *Client) QueryWithDOHMsg(method Method, r Resolver, msg *dns.Msg) (*dns.
 	default:
 		return nil, errors.New("unsupported method")
 	}
-	req, err := http.NewRequest(string(method), r.URL, bytes.NewReader(body))
+	req, err := http.NewRequestWithContext(ctx, string(method), r.URL, bytes.NewReader(body))
 	if err != nil {
 		return nil, err
 	}

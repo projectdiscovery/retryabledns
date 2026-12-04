@@ -28,12 +28,19 @@ var (
 )
 
 type Options struct {
-	BaseResolvers         []string
-	MaxRetries            int
-	Timeout               time.Duration
-	Hostsfile             bool
-	LocalAddrIP           net.IP
-	LocalAddrPort         uint16
+	BaseResolvers []string
+	MaxRetries    int
+	Timeout       time.Duration
+	Hostsfile     bool
+	LocalAddrIP   net.IP
+	LocalAddrPort uint16
+	// ConnectionPoolThreads, when above 1, makes the client reuse UDP
+	// sockets to each UDP resolver instead of opening one per query: up to
+	// this many idle sockets per resolver are kept for the next queries. A
+	// query that finds none idle opens its own, so the pool never limits
+	// the queries in flight, nor the sockets open while they run. Pool
+	// sockets bind LocalAddrIP on an ephemeral port, never LocalAddrPort,
+	// since several are open at once. Not used with Proxy.
 	ConnectionPoolThreads int
 	MaxPerCNAMEFollows    int
 
@@ -62,6 +69,51 @@ type Options struct {
 	// is parsed, DNSData.Raw accumulates across retries, and only
 	// RcodeSuccess breaks the loop.
 	ExitOnStatusCodes []int
+
+	// StopOnNXDomain makes NXDOMAIN final for the name (RFC 8020): the
+	// query isn't retried, and QueryMultiple doesn't ask for the record
+	// types left, since a name that doesn't exist has no records of any
+	// type. It applies whether or not ExitOnStatusCodes lists NXDOMAIN.
+	StopOnNXDomain bool
+
+	// ParallelResolve makes Resolve ask for the A and AAAA records at the
+	// same time instead of one after the other, so it takes one round trip
+	// instead of two. See Resolve for how the answers are merged.
+	ParallelResolve bool
+
+	// SkipRaw leaves DNSData.Raw empty. Building it formats every response
+	// as text, which is wasted work for callers that only read the parsed
+	// records.
+	SkipRaw bool
+
+	// AdaptiveTimeout bounds each attempt by how fast its resolver has been
+	// answering, instead of by Timeout. The first attempt of a query waits
+	// for the resolver's retransmission timeout, estimated from its response
+	// times as TCP does (RFC 6298) and at least MinAdaptiveTimeout, and each
+	// retry waits twice as long, up to Timeout. A dropped query then costs a
+	// fraction of Timeout. A resolver that hasn't answered yet gets Timeout.
+	AdaptiveTimeout bool
+
+	// SkipFailingResolvers makes queries skip a resolver that failed
+	// ResolverFailureThreshold times in a row, for a cooldown that starts at
+	// one second and doubles with each further failure, up to
+	// MaxResolverCooldown. A failure is an attempt with no response at all
+	// (a timeout or a network error); an answer with any rcode counts as a
+	// response. When every resolver is skipped, they are used anyway.
+	SkipFailingResolvers bool
+}
+
+// exitOnNX reports whether rcode is an NXDOMAIN that StopOnNXDomain makes
+// final.
+func (options *Options) exitOnNX(rcode int) bool {
+	return options.StopOnNXDomain && rcode == 3 // dns.RcodeNameError
+}
+
+// definitive reports whether an attempt answered with rcode ends the retry
+// loop even when the answer has no record: ExitOnStatusCodes lists it, or it
+// is an NXDOMAIN with StopOnNXDomain set.
+func (options *Options) definitive(rcode int) bool {
+	return options.exitOnNX(rcode) || (len(options.ExitOnStatusCodes) > 0 && options.exitOnRcode(rcode))
 }
 
 // exitOnRcode reports whether rcode is one of the configured
@@ -69,6 +121,9 @@ type Options struct {
 // historical "break on success" path keeps working unchanged at the
 // call sites that gate on it.
 func (options *Options) exitOnRcode(rcode int) bool {
+	if options.exitOnNX(rcode) {
+		return true
+	}
 	if len(options.ExitOnStatusCodes) == 0 {
 		return rcode == 0 // dns.RcodeSuccess
 	}
