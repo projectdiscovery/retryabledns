@@ -139,23 +139,38 @@ func (s *resolverState) rto() time.Duration {
 }
 
 // pickResolver returns the next resolver in turn and its index in
-// c.resolvers. With SkipFailingResolvers it passes over the resolvers cooling
-// down after failures, unless every one of them is, and lets one attempt try a
+// c.resolvers, other than the one at avoid when there is another (-1 avoids
+// none). With SkipFailingResolvers it passes over the resolvers cooling down
+// after failures, unless every one of them is, and lets one attempt try a
 // failing resolver once its cooldown is over.
-func (c *Client) pickResolver() (int, Resolver) {
+func (c *Client) pickResolver(avoid int) (int, Resolver) {
 	n := uint32(len(c.resolvers))
 	index := c.nextIndex() % n
+	if n > 1 && int(index) == avoid {
+		index = (index + 1) % n
+	}
 	if !c.options.SkipFailingResolvers {
 		return int(index), c.resolvers[index]
 	}
 	now := time.Now()
 	for i := uint32(0); i < n; i++ {
 		j := (index + i) % n
+		if n > 1 && int(j) == avoid {
+			continue
+		}
 		if c.states[j].usable(now) {
 			return int(j), c.resolvers[j]
 		}
 	}
 	return int(index), c.resolvers[index]
+}
+
+// needsConfirmation reports whether an answer without records from the
+// resolver at index waits for another resolver to confirm it, with
+// ConfirmNegative: when the client picks among several resolvers and none
+// gave one before. denier is the resolver that gave one already, -1 if none.
+func (c *Client) needsConfirmation(index, denier int) bool {
+	return c.options.ConfirmNegative && index >= 0 && denier < 0 && len(c.resolvers) > 1
 }
 
 // attemptTimeout returns how long attempt number attempt of a query (0 for

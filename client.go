@@ -333,11 +333,18 @@ func (c *Client) DoContext(ctx context.Context, msg *dns.Msg) (*dns.Msg, error) 
 func (c *Client) doContext(ctx context.Context, msg *dns.Msg) (*dns.Msg, error) {
 	var resp *dns.Msg
 	var err error
-	for i := 0; i < c.options.MaxRetries; i++ {
+	var (
+		// negative is an answer without records awaiting confirmation by
+		// another resolver, given by the one at denier
+		negative *dns.Msg
+		denier   = -1
+		limit    = c.options.MaxRetries
+	)
+	for i := 0; i < limit; i++ {
 		if ctxErr := context.Cause(ctx); ctxErr != nil {
 			return nil, ctxErr
 		}
-		index, resolver := c.pickResolver()
+		index, resolver := c.pickResolver(denier)
 
 		resp, err = c.attempt(ctx, msg, index, resolver, i)
 		if err != nil || resp == nil {
@@ -348,8 +355,20 @@ func (c *Client) doContext(ctx context.Context, msg *dns.Msg) (*dns.Msg, error) 
 			continue
 		}
 
+		if len(resp.Answer) == 0 && c.needsConfirmation(index, denier) {
+			negative, denier = resp, index
+			if i == limit-1 && limit == c.options.MaxRetries {
+				limit++
+			}
+			continue
+		}
+
 		// In case we get a non empty answer stop retrying
 		return resp, nil
+	}
+	if negative != nil {
+		// no other resolver answered: the answer given stands
+		return negative, nil
 	}
 	// When ExitOnStatusCodes is set, suppress non-definitive trailing
 	// responses so callers can't mistake them for an answer.
@@ -678,8 +697,14 @@ func (c *Client) queryMultiple(ctx context.Context, host string, requestTypes []
 			i int
 			// nx is set when StopOnNXDomain ends the query on NXDOMAIN
 			nx bool
+			// denier is the resolver whose answer without records awaits
+			// confirmation by another, with ConfirmNegative, and
+			// denierRcode its rcode
+			denier      = -1
+			denierRcode int
+			limit       = c.options.MaxRetries
 		)
-		for i = 0; i < c.options.MaxRetries; i++ {
+		for i = 0; i < limit; i++ {
 			if ctxErr := context.Cause(ctx); ctxErr != nil {
 				return &dnsdata, ctxErr
 			}
@@ -696,7 +721,7 @@ func (c *Client) queryMultiple(ctx context.Context, host string, requestTypes []
 			if hasResolver {
 				c.nextIndex()
 			} else {
-				index, resolver = c.pickResolver()
+				index, resolver = c.pickResolver(denier)
 			}
 			if r, ok := resolver.(*NetworkResolver); ok && requestType == dns.TypeAXFR {
 				client := c.clientFor(r.Protocol)
@@ -771,6 +796,14 @@ func (c *Client) queryMultiple(ctx context.Context, host string, requestTypes []
 				// see the status code without further retries polluting
 				// dnsdata.
 				if resp != nil && c.options.definitive(resp.Rcode) {
+					if c.needsConfirmation(index, denier) {
+						// one resolver's word: ask another first
+						denier, denierRcode = index, resp.Rcode
+						if i == limit-1 && limit == c.options.MaxRetries {
+							limit++
+						}
+						continue
+					}
 					nx = c.options.exitOnNX(resp.Rcode)
 					break
 				}
@@ -787,8 +820,14 @@ func (c *Client) queryMultiple(ctx context.Context, host string, requestTypes []
 				break
 			}
 		}
+		if i == limit && denier >= 0 && !dnsdata.contains() {
+			// no other resolver answered: the answer given stands
+			dnsdata.StatusCode, dnsdata.StatusCodeRaw = dns.RcodeToString[denierRcode], denierRcode
+			nx = c.options.exitOnNX(denierRcode)
+			err = nil
+		}
 		// Finished retry loop at limit, bail out
-		if i == c.options.MaxRetries && err != nil {
+		if i == limit && err != nil {
 			err = errors.Join(ErrRetriesExceeded, err)
 			break
 		}
