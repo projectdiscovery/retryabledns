@@ -277,26 +277,26 @@ func TestResolverStateRTO(t *testing.T) {
 	var s resolverState
 	require.Zero(t, s.rto())
 	for i := 0; i < 10; i++ {
-		s.answered(5 * time.Millisecond, time.Now())
+		s.answered(5*time.Millisecond, time.Now())
 	}
 	require.Equal(t, MinAdaptiveTimeout, s.rto())
 
 	var slow resolverState
 	for i := 0; i < 10; i++ {
-		slow.answered(400 * time.Millisecond, time.Now())
+		slow.answered(400*time.Millisecond, time.Now())
 	}
 	require.GreaterOrEqual(t, slow.rto(), 400*time.Millisecond)
 
 	client := &Client{options: Options{Timeout: time.Second, MaxRetries: 3, AdaptiveTimeout: true}, states: []resolverState{{}}}
 	require.Equal(t, time.Second, client.attemptTimeout(0, 0), "no sample yet")
-	client.states[0].answered(5 * time.Millisecond, time.Now())
+	client.states[0].answered(5*time.Millisecond, time.Now())
 	require.Equal(t, MinAdaptiveTimeout, client.attemptTimeout(0, 0))
 	require.Equal(t, 2*MinAdaptiveTimeout, client.attemptTimeout(0, 1))
 	require.Equal(t, time.Second, client.attemptTimeout(0, 2), "the last attempt waits Timeout")
 	require.Equal(t, time.Second, client.attemptTimeout(-1, 0), "not one of the client's resolvers")
 
 	single := &Client{options: Options{Timeout: time.Second, MaxRetries: 1, AdaptiveTimeout: true}, states: []resolverState{{}}}
-	single.states[0].answered(5 * time.Millisecond, time.Now())
+	single.states[0].answered(5*time.Millisecond, time.Now())
 	require.Equal(t, time.Second, single.attemptTimeout(0, 0), "a query's only attempt waits Timeout")
 }
 
@@ -304,13 +304,13 @@ func TestResolverStateRTO(t *testing.T) {
 // timeout until the resolver answers again.
 func TestResolverStateBackoff(t *testing.T) {
 	var s resolverState
-	s.answered(5 * time.Millisecond, time.Now())
+	s.answered(5*time.Millisecond, time.Now())
 	now := time.Now()
 	s.failed(now, now)
 	require.Equal(t, 2*MinAdaptiveTimeout, s.rto())
 	s.failed(now, now)
 	require.Equal(t, 4*MinAdaptiveTimeout, s.rto())
-	s.answered(5 * time.Millisecond, time.Now())
+	s.answered(5*time.Millisecond, time.Now())
 	require.Equal(t, MinAdaptiveTimeout, s.rto())
 }
 
