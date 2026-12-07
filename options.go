@@ -100,8 +100,8 @@ type Options struct {
 
 	// SkipFailingResolvers makes queries skip a resolver that failed
 	// ResolverFailureThreshold times in a row, for a cooldown that starts at
-	// one second and doubles with each further failure, up to
-	// MaxResolverCooldown. A failure is an attempt with no response at all
+	// one second and doubles each time the resolver fails again after one,
+	// up to MaxResolverCooldown. A failure is an attempt with no response at all
 	// (a timeout or a network error); an answer with any rcode counts as a
 	// response. When every resolver is skipped, they are used anyway.
 	SkipFailingResolvers bool

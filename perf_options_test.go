@@ -398,6 +398,27 @@ func TestResolverStateCooldown(t *testing.T) {
 	require.True(t, s.usable(later.Add(MaxResolverCooldown)))
 }
 
+// TestResolverStateFallbackDuringCooldown ensures the attempts that reach a
+// resolver during its cooldown, because every resolver is cooling down, don't
+// extend it: the cooldowns grow once per cooldown, not once per attempt.
+func TestResolverStateFallbackDuringCooldown(t *testing.T) {
+	var s resolverState
+	now := time.Now()
+	for i := 0; i < ResolverFailureThreshold; i++ {
+		s.failed(now, now)
+	}
+	require.False(t, s.usable(now))
+	for i := 1; i <= 10; i++ {
+		at := now.Add(time.Duration(i) * 10 * time.Millisecond)
+		s.failed(at, at.Add(5*time.Millisecond))
+	}
+	later := now.Add(firstCooldown)
+	require.True(t, s.usable(later), "tried again once the first cooldown is over")
+	s.failed(later, later)
+	require.False(t, s.usable(later.Add(2*firstCooldown-time.Millisecond)))
+	require.True(t, s.usable(later.Add(2*firstCooldown)), "the try failed: the second cooldown")
+}
+
 // TestAdaptiveTimeoutFollowsSlowerResolver ensures a resolver that becomes
 // slower than its measured timeout is still answered and measured again,
 // rather than timing out on every query from then on.

@@ -96,6 +96,11 @@ func (s *resolverState) failed(started, now time.Time) {
 		s.probeStart = time.Time{}
 	}
 	s.fails++
+	if s.failing && started.Before(s.cooldownUntil) {
+		// sent during the cooldown because every resolver was cooling down,
+		// so it is part of the failures that began the cooldown
+		return
+	}
 	if !s.failing && s.fails < ResolverFailureThreshold {
 		return
 	}
