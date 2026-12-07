@@ -501,6 +501,41 @@ func TestPoolWithLocalAddrPort(t *testing.T) {
 	}
 }
 
+// TestParallelResolveWithLocalAddrPort ensures the A and AAAA queries of a
+// parallel lookup don't compete for a fixed local port: without a pool they
+// run one after the other, with one they still run at the same time.
+func TestParallelResolveWithLocalAddrPort(t *testing.T) {
+	const delay = 100 * time.Millisecond
+	for name, pool := range map[string]int{"unpooled": 0, "pooled": 4} {
+		t.Run(name, func(t *testing.T) {
+			fr := delayedResolver(t, delay)
+			l, err := net.ListenPacket("udp", "127.0.0.1:0")
+			require.NoError(t, err)
+			port := l.LocalAddr().(*net.UDPAddr).Port
+			require.NoError(t, l.Close())
+			client := newTestClient(t, Options{
+				BaseResolvers:         []string{fr.Addr()},
+				Timeout:               time.Second,
+				ParallelResolve:       true,
+				ConnectionPoolThreads: pool,
+				LocalAddrIP:           net.ParseIP("127.0.0.1"),
+				LocalAddrPort:         uint16(port),
+			})
+			for i := 0; i < 3; i++ {
+				start := time.Now()
+				data, err := client.Resolve(fakeHost)
+				elapsed := time.Since(start)
+				require.NoError(t, err)
+				require.Equal(t, []string{"203.0.113.10"}, data.A, "lookup %d", i)
+				require.Equal(t, []string{"2001:db8::10"}, data.AAAA, "lookup %d", i)
+				if pool > 1 {
+					require.Less(t, elapsed, 2*delay-20*time.Millisecond)
+				}
+			}
+		})
+	}
+}
+
 // TestSkipFailingResolvers ensures a resolver that stops answering gets no
 // more queries once it failed ResolverFailureThreshold times in a row, while
 // one that answers with an error rcode is never skipped.

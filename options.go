@@ -78,7 +78,11 @@ type Options struct {
 
 	// ParallelResolve makes Resolve ask for the A and AAAA records at the
 	// same time instead of one after the other, so it takes one round trip
-	// instead of two. See Resolve for how the answers are merged.
+	// instead of two. See Resolve for how the answers are merged. With
+	// LocalAddrIP and LocalAddrPort set, the two queries still run one after
+	// the other unless every resolver is a pooled UDP or a DoH one and
+	// TCPFallback is off, since only one socket can be bound to
+	// LocalAddrPort at a time.
 	ParallelResolve bool
 
 	// SkipRaw leaves DNSData.Raw empty. Building it formats every response

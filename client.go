@@ -244,16 +244,50 @@ func (c *Client) resolveParallel(ctx context.Context, host string) (*DNSData, er
 		aaaa    *DNSData
 		aaaaErr error
 	)
-	wg.Add(1)
-	go func() {
-		defer wg.Done()
+	queryAAAA := func() {
 		aaaa, aaaaErr = c.QueryMultipleContext(ctx, host, []uint16{dns.TypeAAAA})
 		stopOnNX(aaaa)
-	}()
+	}
+	sequential := c.pinsLocalPort()
+	if !sequential {
+		wg.Add(1)
+		go func() {
+			defer wg.Done()
+			queryAAAA()
+		}()
+	}
 	a, aErr := c.QueryMultipleContext(ctx, host, []uint16{dns.TypeA})
 	stopOnNX(a)
+	if sequential {
+		queryAAAA()
+	}
 	wg.Wait()
 	return mergeResolve(a, aErr, aaaa, aaaaErr)
+}
+
+// pinsLocalPort reports whether a query may open a socket bound to
+// LocalAddrPort, which only one socket can be bound to at a time. Pool sockets
+// and DoH connections bind an ephemeral port.
+func (c *Client) pinsLocalPort() bool {
+	if c.options.LocalAddrIP == nil || c.options.LocalAddrPort == 0 {
+		return false
+	}
+	if c.TCPFallback {
+		return true
+	}
+	for _, resolver := range c.resolvers {
+		r, ok := resolver.(*NetworkResolver)
+		if !ok {
+			continue
+		}
+		if c.clientFor(r.Protocol) != c.udpClient {
+			return true
+		}
+		if _, pooled := c.udpConnPool.Get(r.String()); !pooled {
+			return true
+		}
+	}
+	return false
 }
 
 // mergeResolve merges the answers to the A and AAAA queries of a host, as
