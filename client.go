@@ -32,6 +32,10 @@ var (
 
 	// ErrRetriesExceeded is the error returned when the max retries are exceeded
 	ErrRetriesExceeded = errors.New("could not resolve, max retries exceeded")
+
+	// ErrNoResolverLeft is returned by QueryMultipleExceptContext when every
+	// resolver of the client is excepted.
+	ErrNoResolverLeft = errors.New("no resolver left to ask")
 )
 
 var internalRangeCheckerInstance *internalRangeChecker
@@ -55,11 +59,17 @@ type Client struct {
 	// Proxy is set.
 	udpClient   *dns.Client
 	udpConnPool mapsutil.SyncLockMap[string, *ConnPool]
-	tcpClient   *dns.Client
-	dohClient   *doh.Client
-	dotClient   *dns.Client
-	proxyDialer proxy.ContextDialer
-	knownHosts  map[string][]string
+	// udpPoolClient dials the sockets of the pools: as udpClient, but on an
+	// ephemeral local port, since several sockets of a pool are open at once.
+	udpPoolClient *dns.Client
+	tcpClient     *dns.Client
+	dohClient     *doh.Client
+	dotClient     *dns.Client
+	proxyDialer   proxy.ContextDialer
+	knownHosts    map[string][]string
+	// states holds, for each resolver, how fast it answers and whether it
+	// is failing; set with AdaptiveTimeout or SkipFailingResolvers.
+	states []resolverState
 }
 
 // New creates a new dns client
@@ -113,14 +123,26 @@ func NewWithOptions(options Options) (*Client, error) {
 		Dialer:  dotDialer,
 	}
 
+	udpPoolClient := udpClient
+	if options.LocalAddrIP != nil && options.LocalAddrPort != 0 {
+		udpPoolClient = &dns.Client{
+			Timeout: options.Timeout,
+			Dialer:  &net.Dialer{LocalAddr: &net.UDPAddr{IP: options.LocalAddrIP}},
+		}
+	}
+
 	client := Client{
-		options:    options,
-		resolvers:  parsedBaseResolvers,
-		udpClient:  udpClient,
-		tcpClient:  tcpClient,
-		dohClient:  dohClient,
-		dotClient:  dotClient,
-		knownHosts: knownHosts,
+		options:       options,
+		resolvers:     parsedBaseResolvers,
+		udpClient:     udpClient,
+		udpPoolClient: udpPoolClient,
+		tcpClient:     tcpClient,
+		dohClient:     dohClient,
+		dotClient:     dotClient,
+		knownHosts:    knownHosts,
+	}
+	if options.AdaptiveTimeout || options.SkipFailingResolvers {
+		client.states = make([]resolverState, len(parsedBaseResolvers))
 	}
 
 	if options.Proxy != "" {
@@ -189,18 +211,175 @@ func (c *Client) ResolveWithSyscall(host string) (*DNSData, error) {
 // Resolve is the underlying resolve function that actually resolves a host
 // and gets the ip records for that host.
 func (c *Client) Resolve(host string) (*DNSData, error) {
-	return c.QueryMultiple(host, []uint16{dns.TypeA, dns.TypeAAAA})
+	return c.ResolveContext(context.Background(), host)
+}
+
+// ResolveContext is Resolve, stopped when ctx is done.
+//
+// With ParallelResolve the A and AAAA queries run at the same time and the
+// result merges their answers. The error is nil when either found records
+// (then StatusCode is that of its answer), when either ended without error on
+// an NXDOMAIN answer (then StatusCode is NXDOMAIN), and when both answered
+// without records. Otherwise one of them got no answer, and
+// StatusCode is empty: the lookup can't tell whether host has addresses.
+// With StopOnNXDomain an NXDOMAIN answer to one query stops the other.
+func (c *Client) ResolveContext(ctx context.Context, host string) (*DNSData, error) {
+	if !c.options.ParallelResolve {
+		return c.QueryMultipleContext(ctx, host, []uint16{dns.TypeA, dns.TypeAAAA})
+	}
+	return c.resolveParallel(ctx, host)
+}
+
+// resolveParallel queries the A and AAAA records of host at the same time.
+func (c *Client) resolveParallel(ctx context.Context, host string) (*DNSData, error) {
+	ctx, cancel := context.WithCancel(ctx)
+	defer cancel()
+	// an NXDOMAIN answer is about the name, so it settles the other query
+	stopOnNX := func(data *DNSData) {
+		if c.options.StopOnNXDomain && data != nil && data.StatusCode != "" && data.StatusCodeRaw == dns.RcodeNameError {
+			cancel()
+		}
+	}
+	var (
+		wg      sync.WaitGroup
+		aaaa    *DNSData
+		aaaaErr error
+	)
+	queryAAAA := func() {
+		aaaa, aaaaErr = c.QueryMultipleContext(ctx, host, []uint16{dns.TypeAAAA})
+		stopOnNX(aaaa)
+	}
+	sequential := c.pinsLocalPort()
+	if !sequential {
+		wg.Add(1)
+		go func() {
+			defer wg.Done()
+			queryAAAA()
+		}()
+	}
+	a, aErr := c.QueryMultipleContext(ctx, host, []uint16{dns.TypeA})
+	stopOnNX(a)
+	if sequential {
+		queryAAAA()
+	}
+	wg.Wait()
+	return mergeResolve(a, aErr, aaaa, aaaaErr)
+}
+
+// pinsLocalPort reports whether a query may open a socket bound to
+// LocalAddrPort, which only one socket can be bound to at a time. Pool sockets
+// and DoH connections bind an ephemeral port.
+func (c *Client) pinsLocalPort() bool {
+	if c.options.LocalAddrIP == nil || c.options.LocalAddrPort == 0 {
+		return false
+	}
+	if c.TCPFallback {
+		return true
+	}
+	for _, resolver := range c.resolvers {
+		r, ok := resolver.(*NetworkResolver)
+		if !ok {
+			continue
+		}
+		if c.clientFor(r.Protocol) != c.udpClient {
+			return true
+		}
+		if _, pooled := c.udpConnPool.Get(r.String()); !pooled {
+			return true
+		}
+	}
+	return false
+}
+
+// mergeResolve merges the answers to the A and AAAA queries of a host, as
+// ResolveContext describes.
+func mergeResolve(a *DNSData, aErr error, aaaa *DNSData, aaaaErr error) (*DNSData, error) {
+	if a == nil {
+		a = &DNSData{}
+	}
+	if aaaa == nil {
+		aaaa = &DNSData{}
+	}
+	data := *a
+	data.A = append(data.A, aaaa.A...)
+	data.AAAA = append(data.AAAA, aaaa.AAAA...)
+	data.CNAME = append(data.CNAME, aaaa.CNAME...)
+	data.AllRecords = append(data.AllRecords, aaaa.AllRecords...)
+	data.Resolver = append(data.Resolver, aaaa.Resolver...)
+	data.InternalIPs = sliceutil.Dedupe(append(data.InternalIPs, aaaa.InternalIPs...))
+	data.HasInternalIPs = data.HasInternalIPs || aaaa.HasInternalIPs
+	data.HostsFile = data.HostsFile || aaaa.HostsFile
+	data.Raw += aaaa.Raw
+	if data.TTL == 0 || (aaaa.TTL != 0 && aaaa.TTL < data.TTL) {
+		data.TTL = aaaa.TTL
+	}
+	if data.Host == "" {
+		data.Host = aaaa.Host
+	}
+	if data.RawResp == nil {
+		data.RawResp = aaaa.RawResp
+	}
+	if aaaa.Timestamp.After(data.Timestamp) {
+		data.Timestamp = aaaa.Timestamp
+	}
+	// the hosts file entries are in both answers
+	data.dedupe()
+
+	setStatus := func(from *DNSData) {
+		data.StatusCode, data.StatusCodeRaw = from.StatusCode, from.StatusCodeRaw
+	}
+	nx := func(d *DNSData) bool { return d.StatusCode != "" && d.StatusCodeRaw == dns.RcodeNameError }
+	switch {
+	case len(data.A)+len(data.AAAA) > 0:
+		// the status of the answer that has the records
+		if a.StatusCode == "" || len(a.A)+len(a.AAAA) == 0 {
+			setStatus(aaaa)
+		}
+		return &data, nil
+	case nx(a) && aErr == nil:
+		return &data, nil
+	case nx(aaaa) && aaaaErr == nil:
+		setStatus(aaaa)
+		return &data, nil
+	case a.StatusCode != "" && aaaa.StatusCode != "" && aErr == nil && aaaaErr == nil:
+		return &data, nil
+	}
+	data.StatusCode, data.StatusCodeRaw = "", 0
+	err := errors.Join(aErr, aaaaErr)
+	if err == nil {
+		err = ErrRetriesExceeded
+	}
+	return &data, err
 }
 
 // Do sends a provided dns request and return the raw native response
 func (c *Client) Do(msg *dns.Msg) (*dns.Msg, error) {
+	return c.DoContext(context.Background(), msg)
+}
+
+// DoContext is Do, stopped when ctx is done. It leaves msg as it is, so one
+// message can be sent by several goroutines at once; the response carries the
+// ID of msg.
+func (c *Client) DoContext(ctx context.Context, msg *dns.Msg) (*dns.Msg, error) {
+	id := msg.Id
+	resp, err := c.doContext(ctx, msg.Copy())
+	if resp != nil {
+		resp.Id = id
+	}
+	return resp, err
+}
+
+// doContext is DoContext on a message of its own, whose ID each attempt sets.
+func (c *Client) doContext(ctx context.Context, msg *dns.Msg) (*dns.Msg, error) {
 	var resp *dns.Msg
 	var err error
 	for i := 0; i < c.options.MaxRetries; i++ {
-		index := atomic.AddUint32(&c.serversIndex, 1)
-		resolver := c.resolvers[index%uint32(len(c.resolvers))]
+		if ctxErr := context.Cause(ctx); ctxErr != nil {
+			return nil, ctxErr
+		}
+		index, resolver, _ := c.pickResolver(nil)
 
-		resp, err = c.query(msg, resolver)
+		resp, err = c.attempt(ctx, msg, index, resolver, i)
 		if err != nil || resp == nil {
 			continue
 		}
@@ -226,27 +405,47 @@ func (c *Client) Do(msg *dns.Msg) (*dns.Msg, error) {
 	return resp, ErrRetriesExceeded
 }
 
+// attempt sends msg to resolver, at index in c.resolvers (-1 for one that
+// isn't), as attempt number attempt of a query, and records how the resolver
+// did. msg gets a new ID, so a late reply to an earlier attempt can't be
+// taken for the reply to this one.
+func (c *Client) attempt(ctx context.Context, msg *dns.Msg, index int, resolver Resolver, attempt int) (*dns.Msg, error) {
+	msg.Id = dns.Id()
+	attemptCtx := ctx
+	if c.options.AdaptiveTimeout && index >= 0 {
+		// without it Timeout bounds the attempt, which dns.Client applies
+		var cancel context.CancelFunc
+		attemptCtx, cancel = context.WithTimeout(ctx, c.attemptTimeout(index, attempt))
+		defer cancel()
+	}
+	start := time.Now()
+	resp, err := c.query(attemptCtx, msg, resolver)
+	c.recordAttempt(index, err == nil && resp != nil, start, ctx.Err() != nil)
+	return resp, err
+}
+
 // query sends msg to resolver and returns the reply. It either sends the query
 // or returns an error, so a retry loop can't mistake a skipped attempt for an
 // empty answer.
-func (c *Client) query(msg *dns.Msg, resolver Resolver) (*dns.Msg, error) {
+func (c *Client) query(ctx context.Context, msg *dns.Msg, resolver Resolver) (*dns.Msg, error) {
 	switch r := resolver.(type) {
 	case *NetworkResolver:
-		return c.exchange(msg, r.Protocol, r.String())
+		return c.exchange(ctx, msg, r.Protocol, r.String())
 	case *DohResolver:
 		method := doh.MethodPost
 		if r.Protocol == GET {
 			method = doh.MethodGet
 		}
-		return c.dohClient.QueryWithDOHMsg(method, doh.Resolver{URL: r.URL}, msg)
+		return c.dohClient.QueryWithDOHMsgContext(ctx, method, doh.Resolver{URL: r.URL}, msg)
 	default:
 		return nil, fmt.Errorf("unsupported resolver type %T", resolver)
 	}
 }
 
-// exchange sends msg to the resolver at addr over protocol. Any connection it
-// opens is closed before it returns.
-func (c *Client) exchange(msg *dns.Msg, protocol Protocol, addr string) (*dns.Msg, error) {
+// exchange sends msg to the resolver at addr over protocol, within the
+// deadline of ctx. Any connection it opens is closed before it returns,
+// unless a pool keeps it.
+func (c *Client) exchange(ctx context.Context, msg *dns.Msg, protocol Protocol, addr string) (*dns.Msg, error) {
 	client := c.clientFor(protocol)
 	if client == nil {
 		return nil, fmt.Errorf("unsupported protocol %q", protocol)
@@ -255,17 +454,45 @@ func (c *Client) exchange(msg *dns.Msg, protocol Protocol, addr string) (*dns.Ms
 	// connection of its own.
 	if client == c.udpClient {
 		if pool, ok := c.udpConnPool.Get(addr); ok {
-			resp, _, err := pool.Exchange(context.TODO(), client, msg)
+			resp, _, err := pool.Exchange(ctx, c.udpPoolClient, msg)
 			return resp, err
 		}
 	}
-	conn, err := c.dial(client, addr)
+	conn, err := c.dial(ctx, client, addr)
 	if err != nil {
 		return nil, err
 	}
 	defer func() { _ = conn.Close() }()
-	resp, _, err := client.ExchangeWithConn(msg, conn)
+	resp, _, err := exchangeConn(ctx, client, msg, conn)
 	return resp, err
+}
+
+// exchangeConn sends msg on conn and reads the reply, within the deadline of
+// ctx and until ctx is done. reusable is false when conn may be left with a
+// deadline in the past, by a ctx done during the exchange.
+func exchangeConn(ctx context.Context, client *dns.Client, msg *dns.Msg, conn *dns.Conn) (resp *dns.Msg, reusable bool, err error) {
+	// dns.Client takes only the deadline of ctx, not its cancellation
+	stop := func() bool { return true }
+	if ctx.Done() != nil {
+		// dns.Client sets its own deadlines once it starts, which can
+		// overwrite a deadline set here first, so the socket is closed too.
+		// Once this ran, stop returns false and the socket is not reused.
+		stop = context.AfterFunc(ctx, func() {
+			_ = conn.SetDeadline(time.Unix(1, 0))
+			_ = conn.Close()
+		})
+	}
+	resp, _, err = client.ExchangeWithConnContext(ctx, msg, conn)
+	reusable = stop()
+	if err != nil {
+		if cause := context.Cause(ctx); cause != nil {
+			err = errors.Join(cause, err)
+		} else if deadline, ok := ctx.Deadline(); ok && !time.Now().Before(deadline) {
+			// the read stopped at the deadline of ctx, just before its timer
+			err = errors.Join(context.DeadlineExceeded, err)
+		}
+	}
+	return resp, reusable, err
 }
 
 // clientFor returns the client that queries a resolver over protocol, or nil
@@ -290,8 +517,7 @@ func (c *Client) clientFor(protocol Protocol) *dns.Client {
 // proxy when one is set. Timeout bounds the whole setup, including the proxy
 // and TLS handshakes, which otherwise wait forever on a peer that accepts the
 // connection but never answers.
-func (c *Client) dial(client *dns.Client, addr string) (*dns.Conn, error) {
-	ctx := context.Background()
+func (c *Client) dial(ctx context.Context, client *dns.Client, addr string) (*dns.Conn, error) {
 	if c.options.Timeout > 0 {
 		var cancel context.CancelFunc
 		ctx, cancel = context.WithTimeout(ctx, c.options.Timeout)
@@ -393,7 +619,7 @@ func (c *Client) AXFR(host string) (*AXFRData, error) {
 
 // QueryMultiple sends a provided dns request and return the data with a specific resolver
 func (c *Client) QueryMultipleWithResolver(host string, requestTypes []uint16, resolver Resolver) (*DNSData, error) {
-	return c.queryMultiple(host, requestTypes, resolver)
+	return c.queryMultiple(context.Background(), host, requestTypes, resolver, nil)
 }
 
 // CAA helper function
@@ -403,11 +629,28 @@ func (c *Client) CAA(host string) (*DNSData, error) {
 
 // QueryMultiple sends a provided dns request and return the data
 func (c *Client) QueryMultiple(host string, requestTypes []uint16) (*DNSData, error) {
-	return c.queryMultiple(host, requestTypes, nil)
+	return c.queryMultiple(context.Background(), host, requestTypes, nil, nil)
+}
+
+// QueryMultipleContext is QueryMultiple, stopped when ctx is done.
+func (c *Client) QueryMultipleContext(ctx context.Context, host string, requestTypes []uint16) (*DNSData, error) {
+	return c.queryMultiple(ctx, host, requestTypes, nil, nil)
+}
+
+// QueryMultipleExceptContext is QueryMultipleContext asking only the
+// resolvers not listed in except, which names them as DNSData.Resolver does.
+// It gets a second opinion: a caller that got an answer it doubts, such as an
+// NXDOMAIN from one resolver of several, passes the resolvers that gave it.
+// It returns ErrNoResolverLeft when every resolver is listed.
+func (c *Client) QueryMultipleExceptContext(ctx context.Context, host string, requestTypes []uint16, except []string) (*DNSData, error) {
+	if len(except) == 0 {
+		return c.QueryMultipleContext(ctx, host, requestTypes)
+	}
+	return c.queryMultiple(ctx, host, requestTypes, nil, except)
 }
 
 // QueryMultiple sends a provided dns request and return the data
-func (c *Client) queryMultiple(host string, requestTypes []uint16, resolver Resolver) (*DNSData, error) {
+func (c *Client) queryMultiple(ctx context.Context, host string, requestTypes []uint16, resolver Resolver, except []string) (*DNSData, error) {
 	var (
 		hasResolver = resolver != nil
 		dnsdata     DNSData
@@ -454,7 +697,6 @@ func (c *Client) queryMultiple(host string, requestTypes []uint16, resolver Reso
 	}
 
 	msg := &dns.Msg{}
-	msg.Id = dns.Id()
 	msg.SetEdns0(4096, false)
 
 	for _, requestType := range requestTypes {
@@ -484,8 +726,15 @@ func (c *Client) queryMultiple(host string, requestTypes []uint16, resolver Reso
 			msg.Question[0] = question
 		}
 
-		var i int
+		var (
+			i int
+			// nx is set when StopOnNXDomain ends the query on NXDOMAIN
+			nx bool
+		)
 		for i = 0; i < c.options.MaxRetries; i++ {
+			if ctxErr := context.Cause(ctx); ctxErr != nil {
+				return &dnsdata, ctxErr
+			}
 			// These hold only this attempt's result.
 			var (
 				resp   *dns.Msg
@@ -495,9 +744,15 @@ func (c *Client) queryMultiple(host string, requestTypes []uint16, resolver Reso
 				_ = activeConn.Close()
 				activeConn = nil
 			}
-			index := atomic.AddUint32(&c.serversIndex, 1)
-			if !hasResolver {
-				resolver = c.resolvers[index%uint32(len(c.resolvers))]
+			index := -1
+			if hasResolver {
+				c.nextIndex()
+			} else {
+				var ok bool
+				index, resolver, ok = c.pickResolver(except)
+				if !ok {
+					return nil, ErrNoResolverLeft
+				}
 			}
 			if r, ok := resolver.(*NetworkResolver); ok && requestType == dns.TypeAXFR {
 				client := c.clientFor(r.Protocol)
@@ -505,15 +760,16 @@ func (c *Client) queryMultiple(host string, requestTypes []uint16, resolver Reso
 					// zone transfers run over TCP, so it is the safe default
 					client = c.tcpClient
 				}
+				msg.Id = dns.Id()
 				var dnsconn *dns.Conn
-				dnsconn, err = c.dial(client, resolver.String())
+				dnsconn, err = c.dial(ctx, client, resolver.String())
 				if err == nil {
 					activeConn = dnsconn
 					dnsTransfer := &dns.Transfer{Conn: dnsconn}
 					trResp, err = dnsTransfer.In(msg, resolver.String())
 				}
 			} else {
-				resp, err = c.query(msg, resolver)
+				resp, err = c.attempt(ctx, msg, index, resolver, i)
 			}
 
 			if err != nil || (trResp == nil && resp == nil) {
@@ -522,7 +778,7 @@ func (c *Client) queryMultiple(host string, requestTypes []uint16, resolver Reso
 
 			// https://github.com/projectdiscovery/retryabledns/issues/25
 			if resp != nil && resp.Truncated && c.TCPFallback {
-				resp, err = c.exchange(msg, TCP, resolver.String())
+				resp, err = c.exchange(ctx, msg, TCP, resolver.String())
 				if err != nil || resp == nil {
 					continue
 				}
@@ -555,7 +811,9 @@ func (c *Client) queryMultiple(host string, requestTypes []uint16, resolver Reso
 			case resp != nil:
 				dnsdata.StatusCode = dns.RcodeToString[resp.Rcode]
 				dnsdata.StatusCodeRaw = resp.Rcode
-				dnsdata.Raw += resp.String()
+				if !c.options.SkipRaw {
+					dnsdata.Raw += resp.String()
+				}
 			case trResp != nil:
 				// pass
 			}
@@ -565,9 +823,11 @@ func (c *Client) queryMultiple(host string, requestTypes []uint16, resolver Reso
 			if err != nil || !dnsdata.contains() {
 				// An empty response can still be a definitive answer
 				// (e.g. NXDOMAIN) when the user has opted into that via
-				// ExitOnStatusCodes. Break so callers see the status
-				// code without further retries polluting dnsdata.
-				if len(c.options.ExitOnStatusCodes) > 0 && resp != nil && c.options.exitOnRcode(resp.Rcode) {
+				// ExitOnStatusCodes or StopOnNXDomain. Break so callers
+				// see the status code without further retries polluting
+				// dnsdata.
+				if resp != nil && c.options.definitive(resp.Rcode) {
+					nx = c.options.exitOnNX(resp.Rcode)
 					break
 				}
 				continue
@@ -588,9 +848,18 @@ func (c *Client) queryMultiple(host string, requestTypes []uint16, resolver Reso
 			err = errors.Join(ErrRetriesExceeded, err)
 			break
 		}
+		// a name that doesn't exist has no record of the types left
+		if nx {
+			break
+		}
 	}
 
 	return &dnsdata, err
+}
+
+// nextIndex advances the turn of the resolvers.
+func (c *Client) nextIndex() uint32 {
+	return atomic.AddUint32(&c.serversIndex, 1)
 }
 
 // QueryParallel sends a provided dns request to multiple resolvers in parallel.
@@ -610,7 +879,7 @@ func (c *Client) QueryParallel(host string, requestType uint16, resolvers []stri
 		wg.Add(1)
 		go func(resolver string, dnsdata *DNSData) {
 			defer wg.Done()
-			resp, err := c.query(msg.Copy(), parseResolver(resolver))
+			resp, err := c.query(context.Background(), msg.Copy(), parseResolver(resolver))
 			if err != nil {
 				return
 			}
@@ -624,7 +893,9 @@ func (c *Client) QueryParallel(host string, requestType uint16, resolvers []stri
 			dnsdata.Timestamp = time.Now()
 			dnsdata.Resolver = append(dnsdata.Resolver, resolver)
 			dnsdata.RawResp = resp
-			dnsdata.Raw = resp.String()
+			if !c.options.SkipRaw {
+				dnsdata.Raw = resp.String()
+			}
 			dnsdata.dedupe()
 		}(resolver, &dnsdata)
 	}
