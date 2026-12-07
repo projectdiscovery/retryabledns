@@ -161,6 +161,23 @@ func TestParallelResolveNXDomain(t *testing.T) {
 	require.LessOrEqual(t, fr.Queries(), int64(2))
 }
 
+// TestParallelResolveStatusOfRecords ensures a lookup that found records of
+// one type reports the status of that answer, not the failure of the other.
+func TestParallelResolveStatusOfRecords(t *testing.T) {
+	fr := newFakeResolverFunc(t, func(req *dns.Msg) *dns.Msg {
+		if req.Question[0].Qtype == dns.TypeA {
+			return fixedResponse(dns.RcodeServerFailure, nil)(req)
+		}
+		return fixedResponse(dns.RcodeSuccess, []dns.RR{aaaarecord(fakeHost, "2001:db8::10")})(req)
+	})
+	client := newTestClient(t, Options{BaseResolvers: []string{fr.Addr()}, MaxRetries: 2, ParallelResolve: true})
+	data, err := client.Resolve(fakeHost)
+	require.NoError(t, err)
+	require.Equal(t, []string{"2001:db8::10"}, data.AAAA)
+	require.Equal(t, "NOERROR", data.StatusCode)
+	require.Equal(t, dns.RcodeSuccess, data.StatusCodeRaw)
+}
+
 // TestMergeResolve covers how ParallelResolve merges the A and AAAA answers.
 func TestMergeResolve(t *testing.T) {
 	noerror := func(records ...string) *DNSData {
@@ -175,6 +192,7 @@ func TestMergeResolve(t *testing.T) {
 		return d
 	}
 	nxdomain := &DNSData{StatusCode: "NXDOMAIN", StatusCodeRaw: dns.RcodeNameError}
+	servfail := &DNSData{StatusCode: "SERVFAIL", StatusCodeRaw: dns.RcodeServerFailure}
 	failed := &DNSData{}
 	errFailed := errors.Join(ErrRetriesExceeded, errors.New("i/o timeout"))
 
@@ -189,6 +207,9 @@ func TestMergeResolve(t *testing.T) {
 		{name: "both found", a: noerror("192.0.2.1"), aaaa: noerror("2001:db8::1"), status: "NOERROR", addrs: 2},
 		{name: "A found, AAAA failed", a: noerror("192.0.2.1"), aaaa: failed, xErr: errFailed, status: "NOERROR", addrs: 1},
 		{name: "A failed, AAAA found", a: failed, aErr: errFailed, aaaa: noerror("2001:db8::1"), status: "NOERROR", addrs: 1},
+		{name: "A SERVFAIL, AAAA found", a: servfail, aaaa: noerror("2001:db8::1"), status: "NOERROR", addrs: 1},
+		{name: "A NXDOMAIN then failed, AAAA SERVFAIL", a: nxdomain, aErr: errFailed, aaaa: servfail, wantErr: true},
+		{name: "A SERVFAIL, AAAA NXDOMAIN then failed", a: servfail, aaaa: nxdomain, xErr: errFailed, wantErr: true},
 		{name: "A NXDOMAIN, AAAA cancelled", a: nxdomain, aaaa: failed, xErr: context.Canceled, status: "NXDOMAIN"},
 		{name: "AAAA NXDOMAIN, A failed", a: failed, aErr: errFailed, aaaa: nxdomain, status: "NXDOMAIN"},
 		{name: "both empty", a: noerror(), aaaa: noerror(), status: "NOERROR"},

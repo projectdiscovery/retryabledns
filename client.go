@@ -217,9 +217,10 @@ func (c *Client) Resolve(host string) (*DNSData, error) {
 // ResolveContext is Resolve, stopped when ctx is done.
 //
 // With ParallelResolve the A and AAAA queries run at the same time and the
-// result merges their answers. The error is nil when either found records,
-// when either answered NXDOMAIN (then StatusCode is NXDOMAIN), and when both
-// answered without records. Otherwise one of them got no answer, and
+// result merges their answers. The error is nil when either found records
+// (then StatusCode is that of its answer), when either ended without error on
+// an NXDOMAIN answer (then StatusCode is NXDOMAIN), and when both answered
+// without records. Otherwise one of them got no answer, and
 // StatusCode is empty: the lookup can't tell whether host has addresses.
 // With StopOnNXDomain an NXDOMAIN answer to one query stops the other.
 func (c *Client) ResolveContext(ctx context.Context, host string) (*DNSData, error) {
@@ -330,13 +331,14 @@ func mergeResolve(a *DNSData, aErr error, aaaa *DNSData, aaaaErr error) (*DNSDat
 	nx := func(d *DNSData) bool { return d.StatusCode != "" && d.StatusCodeRaw == dns.RcodeNameError }
 	switch {
 	case len(data.A)+len(data.AAAA) > 0:
-		if a.StatusCode == "" {
+		// the status of the answer that has the records
+		if a.StatusCode == "" || len(a.A)+len(a.AAAA) == 0 {
 			setStatus(aaaa)
 		}
 		return &data, nil
-	case nx(a):
+	case nx(a) && aErr == nil:
 		return &data, nil
-	case nx(aaaa):
+	case nx(aaaa) && aaaaErr == nil:
 		setStatus(aaaa)
 		return &data, nil
 	case a.StatusCode != "" && aaaa.StatusCode != "" && aErr == nil && aaaaErr == nil:
