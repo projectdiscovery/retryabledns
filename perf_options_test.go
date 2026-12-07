@@ -335,6 +335,22 @@ func TestResolverStateBackoff(t *testing.T) {
 	require.Equal(t, MinAdaptiveTimeout, s.rto())
 }
 
+// TestAttemptTimeoutDoublesOncePerRetry ensures each retry of a query waits
+// twice as long as the attempt before, also when it goes to the resolver whose
+// timeout the attempt before already doubled.
+func TestAttemptTimeoutDoublesOncePerRetry(t *testing.T) {
+	client := &Client{options: Options{Timeout: 10 * time.Second, MaxRetries: 4, AdaptiveTimeout: true}, states: []resolverState{{}}}
+	client.states[0].answered(5*time.Millisecond, time.Now())
+	require.Equal(t, MinAdaptiveTimeout, client.attemptTimeout(0, 0))
+	now := time.Now()
+	client.states[0].failed(now, now)
+	require.Equal(t, 2*MinAdaptiveTimeout, client.attemptTimeout(0, 1))
+	client.states[0].failed(now, now)
+	require.Equal(t, 4*MinAdaptiveTimeout, client.attemptTimeout(0, 2))
+	client.states[0].answered(5*time.Millisecond, time.Now())
+	require.Equal(t, 4*MinAdaptiveTimeout, client.attemptTimeout(0, 2), "a resolver that didn't time out still waits longer per retry")
+}
+
 func TestResolverStateCooldown(t *testing.T) {
 	var s resolverState
 	now := time.Now()

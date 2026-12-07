@@ -1,6 +1,7 @@
 package retryabledns
 
 import (
+	"math"
 	"slices"
 	"sync"
 	"time"
@@ -149,12 +150,24 @@ func (s *resolverState) usable(now time.Time) bool {
 // doubled for each attempt that timed out since its last response. It is 0
 // until the resolver answers.
 func (s *resolverState) rto() time.Duration {
+	return s.attemptRTO(0, math.MaxInt64)
+}
+
+// attemptRTO returns rto doubled once per attempt of a query before attempt
+// number attempt, up to limit, counting the doublings rto already has for the
+// attempts that timed out since the last response. It is 0 until the
+// resolver answers.
+func (s *resolverState) attemptRTO(attempt int, limit time.Duration) time.Duration {
 	s.mu.Lock()
 	defer s.mu.Unlock()
 	if s.srtt == 0 {
 		return 0
 	}
-	return max(s.srtt+4*s.rttvar, MinAdaptiveTimeout) << s.backoff
+	timeout := max(s.srtt+4*s.rttvar, MinAdaptiveTimeout) << s.backoff
+	for i := s.backoff; i < attempt && timeout < limit; i++ {
+		timeout *= 2
+	}
+	return min(timeout, limit)
 }
 
 // pickResolver returns the next resolver in turn and its index in
@@ -203,14 +216,10 @@ func (c *Client) attemptTimeout(index, attempt int) time.Duration {
 		// that became slower than its estimate still answers and is measured
 		return limit
 	}
-	timeout := c.states[index].rto()
-	if timeout == 0 {
-		return limit
+	if timeout := c.states[index].attemptRTO(attempt, limit); timeout > 0 {
+		return timeout
 	}
-	for i := 0; i < attempt && timeout < limit; i++ {
-		timeout *= 2
-	}
-	return min(timeout, limit)
+	return limit
 }
 
 // recordAttempt records the outcome of an attempt sent at started to the
