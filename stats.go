@@ -1,7 +1,6 @@
 package retryabledns
 
 import (
-	"sync"
 	"sync/atomic"
 	"time"
 )
@@ -86,45 +85,25 @@ func (rs *resolverStats) snapshot(resolver string) ResolverStats {
 }
 
 // statsRegistry holds the live counters for the resolvers configured in the
-// client. Entries are created lazily on first use, but only for the fixed set
-// of configured resolvers, so the map is bounded by the configured list.
-// Ad-hoc nameservers (Trace referrals, QueryParallel targets, AXFR name
-// servers, explicit per-call resolvers) are never recorded.
+// client. The map is built once at construction for the fixed set of
+// configured resolvers and is never mutated afterwards, so record() is
+// completely lock-free on the hot path. Ad-hoc nameservers (Trace referrals,
+// QueryParallel targets, AXFR name servers, explicit per-call resolvers) are
+// never recorded.
 type statsRegistry struct {
-	mu      sync.RWMutex
 	entries map[string]*resolverStats
-	// allowed is the set of resolver strings that may be recorded. It is
-	// built once at construction and is read-only afterwards.
-	allowed map[string]struct{}
 }
 
 func newStatsRegistry(resolvers ...string) *statsRegistry {
-	allowed := make(map[string]struct{}, len(resolvers))
+	entries := make(map[string]*resolverStats, len(resolvers))
 	for _, r := range resolvers {
 		if r != "" {
-			allowed[r] = struct{}{}
+			if _, exists := entries[r]; !exists {
+				entries[r] = &resolverStats{}
+			}
 		}
 	}
-	return &statsRegistry{entries: make(map[string]*resolverStats), allowed: allowed}
-}
-
-// get returns the counter set for the given resolver, creating it on
-// first use.
-func (r *statsRegistry) get(resolver string) *resolverStats {
-	r.mu.RLock()
-	rs, ok := r.entries[resolver]
-	r.mu.RUnlock()
-	if ok {
-		return rs
-	}
-	r.mu.Lock()
-	defer r.mu.Unlock()
-	if rs, ok = r.entries[resolver]; ok {
-		return rs
-	}
-	rs = &resolverStats{}
-	r.entries[resolver] = rs
-	return rs
+	return &statsRegistry{entries: entries}
 }
 
 // record updates the counters for resolver with the duration and result
@@ -132,37 +111,46 @@ func (r *statsRegistry) get(resolver string) *resolverStats {
 // callers don't need to guard the "unknown resolver" path and ad-hoc
 // nameservers can't grow the map.
 func (r *statsRegistry) record(resolver string, duration time.Duration, err error) {
-	if _, ok := r.allowed[resolver]; !ok {
+	rs, ok := r.entries[resolver]
+	if !ok {
 		return
 	}
-	r.get(resolver).record(duration, err)
+	rs.record(duration, err)
 }
 
 // snapshot returns the current counter values for every resolver that
 // has been observed at least once. The returned map is fully owned by
 // the caller.
 func (r *statsRegistry) snapshot() map[string]ResolverStats {
-	r.mu.RLock()
-	defer r.mu.RUnlock()
 	out := make(map[string]ResolverStats, len(r.entries))
 	for resolver, rs := range r.entries {
-		out[resolver] = rs.snapshot(resolver)
+		snap := rs.snapshot(resolver)
+		if snap.Requests == 0 {
+			continue
+		}
+		out[resolver] = snap
 	}
 	return out
 }
 
-// reset drops all counters. New attempts after a reset start from zero.
+// reset zeroes all counters. New attempts after a reset start from zero.
 func (r *statsRegistry) reset() {
-	r.mu.Lock()
-	defer r.mu.Unlock()
-	r.entries = make(map[string]*resolverStats)
+	for _, rs := range r.entries {
+		rs.requests.Store(0)
+		rs.successes.Store(0)
+		rs.errors.Store(0)
+		rs.totalDuration.Store(0)
+		rs.lastLatency.Store(0)
+		rs.lastError.Store(nil)
+	}
 }
 
 // Stats returns a point-in-time snapshot of the per-resolver counters
 // accumulated by every attempt the client has issued so far against its
-// configured resolvers. The map is keyed by the resolver string (matching
-// Resolver.String()) and only holds configured resolvers that have seen at
-// least one attempt. Nameservers reached outside the configured list (Trace
+// configured resolvers. Network resolvers are keyed by "proto:host:port"
+// (for example "udp:1.1.1.1:53" or "tcp:1.1.1.1:53") and DoH resolvers by
+// their URL. Only configured resolvers that have seen at least one attempt
+// are included. Nameservers reached outside the configured list (Trace
 // referrals, QueryParallel, AXFR, QueryMultipleWithResolver) are not tracked.
 //
 // Stats are tracked automatically; there is no opt-in. Counters are
@@ -178,22 +166,40 @@ func (c *Client) ResetStats() {
 	c.stats.reset()
 }
 
-// recordAttempt is the single chokepoint through which resolver
-// attempts publish their outcome. It is called from every place in the
-// retry loop that issues a transport-level exchange.
-func (c *Client) recordAttempt(resolver Resolver, start time.Time, err error) {
+// recordStats is the single chokepoint through which resolver attempts
+// publish their outcome to the stats registry.
+func (c *Client) recordStats(resolver Resolver, start time.Time, err error) {
 	if resolver == nil {
 		return
 	}
-	c.stats.record(resolver.String(), time.Since(start), err)
+	c.stats.record(resolverKey(resolver), time.Since(start), err)
+}
+
+// resolverKey returns the stats key for a resolver: "proto:host:port" for
+// network resolvers so distinct transports on the same host:port are tracked
+// separately, and Resolver.String() for DoH resolvers.
+func resolverKey(r Resolver) string {
+	switch nr := r.(type) {
+	case nil:
+		return ""
+	case *NetworkResolver:
+		if nr == nil {
+			return ""
+		}
+		return nr.Protocol.StringWithSemicolon() + nr.String()
+	case NetworkResolver:
+		return nr.Protocol.StringWithSemicolon() + nr.String()
+	default:
+		return r.String()
+	}
 }
 
 // resolverKeys returns the stats keys of the configured resolvers.
 func resolverKeys(resolvers []Resolver) []string {
 	keys := make([]string, 0, len(resolvers))
 	for _, r := range resolvers {
-		if r != nil {
-			keys = append(keys, r.String())
+		if k := resolverKey(r); k != "" {
+			keys = append(keys, k)
 		}
 	}
 	return keys

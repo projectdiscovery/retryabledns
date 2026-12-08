@@ -47,13 +47,13 @@ var poolFuncs = map[string]bool{
 var connectAllowed = map[string][]string{
 	"Client.dial":               {"(*github.com/miekg/dns.Client).DialContext"},
 	"Client.dialProxy":          {"(golang.org/x/net/proxy.ContextDialer).DialContext"},
-	"Client.exchange":           {"(*github.com/miekg/dns.Client).ExchangeWithConn", "(*" + thisPkg + ".ConnPool).Exchange"},
-	"Client.queryMultiple":      {"(*github.com/miekg/dns.Transfer).In"},      // its Conn comes from dial
-	"Client.ResolveWithSyscall": {"net.LookupIP"},                             // the OS resolver, by design
-	"Options.GetLocalAddr":      {"net.ResolveUDPAddr", "net.ResolveTCPAddr"}, // LocalAddrIP is an IP
-	"NewWithOptions":            {thisPkg + ".NewConnPool"},                   // only without a proxy
-	"NewConnPool":               {"github.com/miekg/dns.Dial"},
-	"ConnPool.Exchange":         {"(*github.com/miekg/dns.Client).ExchangeWithConn"},
+	"Client.exchange":           {"(*" + thisPkg + ".ConnPool).Exchange"},
+	"exchangeConn":              {"(*github.com/miekg/dns.Client).ExchangeWithConnContext"}, // its conn comes from dial or a pool
+	"Client.queryMultiple":      {"(*github.com/miekg/dns.Transfer).In"},                    // its Conn comes from dial
+	"Client.ResolveWithSyscall": {"net.LookupIP"},                                           // the OS resolver, by design
+	"Options.GetLocalAddr":      {"net.ResolveUDPAddr", "net.ResolveTCPAddr"},               // LocalAddrIP is an IP
+	"NewWithOptions":            {thisPkg + ".NewConnPool"},                                 // only without a proxy
+	"ConnPool.get":              {"(*github.com/miekg/dns.Client).DialContext"},             // pools exist only without a proxy
 }
 
 // TestResolverConnectionsGoThroughDial fails when code outside connectAllowed

@@ -143,7 +143,7 @@ func TestClient_RecordAttemptNilResolver(t *testing.T) {
 	client, err := New([]string{"1.1.1.1:53"}, 1)
 	require.NoError(t, err)
 	require.NotPanics(t, func() {
-		client.recordAttempt(nil, time.Now(), nil)
+		client.recordStats(nil, time.Now(), nil)
 	})
 	require.Empty(t, client.Stats())
 }
@@ -162,8 +162,8 @@ func TestClient_QueryRecordsStats(t *testing.T) {
 	require.NoError(t, err)
 
 	stats := client.Stats()
-	rs, ok := stats["1.1.1.1:53"]
-	require.True(t, ok, "expected stats entry for 1.1.1.1:53, got %v", stats)
+	rs, ok := stats["udp:1.1.1.1:53"]
+	require.True(t, ok, "expected stats entry for udp:1.1.1.1:53, got %v", stats)
 	require.GreaterOrEqual(t, rs.Requests, uint64(1))
 	require.GreaterOrEqual(t, rs.Successes, uint64(1))
 	require.Equal(t, uint64(0), rs.Errors)
@@ -186,7 +186,7 @@ func TestClient_QueryRecordsErrorStats(t *testing.T) {
 
 	_, _ = client.QueryMultiple("scanme.sh", []uint16{dns.TypeA})
 
-	rs, ok := client.Stats()["127.0.0.1:1"]
+	rs, ok := client.Stats()["udp:127.0.0.1:1"]
 	require.True(t, ok)
 	require.GreaterOrEqual(t, rs.Errors, uint64(1))
 	require.Error(t, rs.LastError)
@@ -195,7 +195,7 @@ func TestClient_QueryRecordsErrorStats(t *testing.T) {
 func TestClient_ResetStats(t *testing.T) {
 	client, err := New([]string{"1.1.1.1:53"}, 1)
 	require.NoError(t, err)
-	client.stats.record("1.1.1.1:53", time.Millisecond, nil)
+	client.stats.record("udp:1.1.1.1:53", time.Millisecond, nil)
 
 	require.NotEmpty(t, client.Stats())
 	client.ResetStats()
@@ -222,7 +222,7 @@ func TestClient_TCPFallbackRecordsStats(t *testing.T) {
 
 	_, err = client.QueryMultiple(fakeHost, []uint16{dns.TypeA})
 	require.NoError(t, err)
-	rs := client.Stats()[fr.Addr()]
+	rs := client.Stats()["udp:"+fr.Addr()]
 	require.Equal(t, uint64(2), rs.Requests, "the UDP query and its TCP retry are two attempts")
 	require.Equal(t, uint64(2), rs.Successes)
 }
@@ -255,7 +255,34 @@ func TestClient_StatsIgnoreAdHocNameservers(t *testing.T) {
 	require.NoError(t, err)
 	stats := client.Stats()
 	require.Len(t, stats, 1)
-	require.Equal(t, uint64(1), stats[configured.Addr()].Requests)
+	require.Equal(t, uint64(1), stats["udp:"+configured.Addr()].Requests)
+}
+
+// TestClient_StatsSeparateProtocols verifies that UDP and TCP resolvers on
+// the same host:port are tracked under distinct proto:host:port keys.
+func TestClient_StatsSeparateProtocols(t *testing.T) {
+	fr := &fakeResolver{respond: fixedResponse(dns.RcodeSuccess, []dns.RR{arecord(fakeHost, "203.0.113.10")})}
+	fr.startUDP(t, "127.0.0.1:0")
+	fr.startTCP(t, fr.addr)
+
+	udpKey := "udp:" + fr.Addr()
+	tcpKey := "tcp:" + fr.Addr()
+	client, err := NewWithOptions(Options{
+		BaseResolvers: []string{udpKey, tcpKey},
+		MaxRetries:    1,
+		Timeout:       time.Second,
+	})
+	require.NoError(t, err)
+
+	_, err = client.QueryMultipleWithResolver(fakeHost, []uint16{dns.TypeA}, parseResolver(udpKey))
+	require.NoError(t, err)
+	_, err = client.QueryMultipleWithResolver(fakeHost, []uint16{dns.TypeA}, parseResolver(tcpKey))
+	require.NoError(t, err)
+
+	stats := client.Stats()
+	require.Len(t, stats, 2)
+	require.Equal(t, uint64(1), stats[udpKey].Requests)
+	require.Equal(t, uint64(1), stats[tcpKey].Requests)
 }
 
 // TestClient_TraceStatsBounded runs a real Trace, which walks the root and
@@ -272,6 +299,6 @@ func TestClient_TraceStatsBounded(t *testing.T) {
 	require.NotEmpty(t, trace.DNSData, "trace must have walked some nameservers")
 
 	for key := range client.Stats() {
-		require.Equal(t, "1.1.1.1:53", key, "only the configured resolver may be tracked")
+		require.Equal(t, "udp:1.1.1.1:53", key, "only the configured resolver may be tracked")
 	}
 }
