@@ -67,6 +67,7 @@ type Client struct {
 	dotClient     *dns.Client
 	proxyDialer   proxy.ContextDialer
 	knownHosts    map[string][]string
+	stats         *statsRegistry
 	// states holds, for each resolver, how fast it answers and whether it
 	// is failing; set with AdaptiveTimeout or SkipFailingResolvers.
 	states []resolverState
@@ -140,6 +141,7 @@ func NewWithOptions(options Options) (*Client, error) {
 		dohClient:     dohClient,
 		dotClient:     dotClient,
 		knownHosts:    knownHosts,
+		stats:         newStatsRegistry(resolverKeys(parsedBaseResolvers)...),
 	}
 	if options.AdaptiveTimeout || options.SkipFailingResolvers {
 		client.states = make([]resolverState, len(parsedBaseResolvers))
@@ -421,6 +423,7 @@ func (c *Client) attempt(ctx context.Context, msg *dns.Msg, index int, resolver 
 	start := time.Now()
 	resp, err := c.query(attemptCtx, msg, resolver)
 	c.recordAttempt(index, err == nil && resp != nil, start, ctx.Err() != nil)
+	c.recordStats(resolver, start, err)
 	return resp, err
 }
 
@@ -778,7 +781,9 @@ func (c *Client) queryMultiple(ctx context.Context, host string, requestTypes []
 
 			// https://github.com/projectdiscovery/retryabledns/issues/25
 			if resp != nil && resp.Truncated && c.TCPFallback {
+				attemptStart := time.Now()
 				resp, err = c.exchange(ctx, msg, TCP, resolver.String())
+				c.recordStats(resolver, attemptStart, err)
 				if err != nil || resp == nil {
 					continue
 				}
@@ -879,7 +884,10 @@ func (c *Client) QueryParallel(host string, requestType uint16, resolvers []stri
 		wg.Add(1)
 		go func(resolver string, dnsdata *DNSData) {
 			defer wg.Done()
-			resp, err := c.query(context.Background(), msg.Copy(), parseResolver(resolver))
+			r := parseResolver(resolver)
+			attemptStart := time.Now()
+			resp, err := c.query(context.Background(), msg.Copy(), r)
+			c.recordStats(r, attemptStart, err)
 			if err != nil {
 				return
 			}
