@@ -757,7 +757,6 @@ func (c *Client) queryMultiple(ctx context.Context, host string, requestTypes []
 					return nil, ErrNoResolverLeft
 				}
 			}
-			attemptStart := time.Now()
 			if r, ok := resolver.(*NetworkResolver); ok && requestType == dns.TypeAXFR {
 				client := c.clientFor(r.Protocol)
 				if client == nil {
@@ -782,7 +781,7 @@ func (c *Client) queryMultiple(ctx context.Context, host string, requestTypes []
 
 			// https://github.com/projectdiscovery/retryabledns/issues/25
 			if resp != nil && resp.Truncated && c.TCPFallback {
-				attemptStart = time.Now()
+				attemptStart := time.Now()
 				resp, err = c.exchange(ctx, msg, TCP, resolver.String())
 				c.recordStats(resolver, attemptStart, err)
 				if err != nil || resp == nil {
