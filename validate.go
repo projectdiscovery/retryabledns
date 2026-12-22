@@ -23,8 +23,10 @@ var ipv4InternalRanges = []string{
 
 // ipv6InternalRanges contains the IP ranges internal in IPv6 range.
 var ipv6InternalRanges = []string{
-	"::1/128",       // Loopback
-	"64:ff9b::/96",  // IPv4/IPv6 translation (RFC 6052)
+	"::/128",         // Unspecified address (RFC 4291)
+	"::1/128",        // Loopback
+	"64:ff9b::/96",   // IPv4/IPv6 translation (RFC 6052)
+	"64:ff9b:1::/48", // Local-use IPv4/IPv6 translation (RFC 8215)
 	"100::/64",      // Discard prefix (RFC 6666)
 	"2001::/32",     // Teredo tunneling
 	"2001:10::/28",  // Deprecated (previously ORCHID)
