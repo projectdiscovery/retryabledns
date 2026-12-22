@@ -23,17 +23,19 @@ var ipv4InternalRanges = []string{
 
 // ipv6InternalRanges contains the IP ranges internal in IPv6 range.
 var ipv6InternalRanges = []string{
-	"::1/128",       // Loopback
-	"64:ff9b::/96",  // IPv4/IPv6 translation (RFC 6052)
-	"100::/64",      // Discard prefix (RFC 6666)
-	"2001::/32",     // Teredo tunneling
-	"2001:10::/28",  // Deprecated (previously ORCHID)
-	"2001:20::/28",  // ORCHIDv2
-	"2001:db8::/32", // Addresses used in documentation and example source code
-	"2002::/16",     // 6to4
-	"fc00::/7",      // Unique local address
-	"fe80::/10",     // Link-local address
-	"ff00::/8",      // Multicast
+	"::/128",         // Unspecified address (RFC 4291)
+	"::1/128",        // Loopback
+	"64:ff9b::/96",   // IPv4/IPv6 translation (RFC 6052)
+	"64:ff9b:1::/48", // Local-use IPv4/IPv6 translation (RFC 8215)
+	"100::/64",       // Discard prefix (RFC 6666)
+	"2001::/32",      // Teredo tunneling
+	"2001:10::/28",   // Deprecated (previously ORCHID)
+	"2001:20::/28",   // ORCHIDv2
+	"2001:db8::/32",  // Addresses used in documentation and example source code
+	"2002::/16",      // 6to4
+	"fc00::/7",       // Unique local address
+	"fe80::/10",      // Link-local address
+	"ff00::/8",       // Multicast
 }
 
 // internalRangeChecker contains a list of internal IP ranges.
@@ -95,6 +97,9 @@ func (r *internalRangeChecker) ContainsIPv4(IP net.IP) bool {
 
 // ContainsIPv6 checks whether a given IP address exists in the internal IPv6 ranges.
 func (r *internalRangeChecker) ContainsIPv6(IP net.IP) bool {
+	if IP.To4() != nil {
+		return r.ContainsIPv4(IP)
+	}
 	for _, net := range r.ipv6 {
 		if net.Contains(IP) {
 			return true
