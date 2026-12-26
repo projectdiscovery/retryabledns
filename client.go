@@ -8,6 +8,7 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"maps"
 	"math/rand"
 	"net"
 	"net/url"
@@ -86,7 +87,7 @@ func NewWithOptions(options Options) (*Client, error) {
 	parsedBaseResolvers := parseResolvers(sliceutil.Dedupe(options.BaseResolvers))
 	var knownHosts map[string][]string
 	if options.Hostsfile {
-		knownHosts, _ = hostsfile.ParseDefault()
+		knownHosts, _ = loadKnownHosts(hostsfile.Path())
 	}
 
 	if options.MaxPerCNAMEFollows == 0 {
@@ -186,6 +187,28 @@ func NewWithOptions(options Options) (*Client, error) {
 		}
 	}
 	return &client, nil
+}
+
+// knownHostKey returns the key host is stored under in knownHosts: host names
+// are case-insensitive, and a trailing dot names the same host.
+func knownHostKey(host string) string {
+	return strings.TrimSuffix(strings.ToLower(host), ".")
+}
+
+// loadKnownHosts returns the addresses in the hosts file at path, keyed by
+// knownHostKey. Names that differ only in case are one host, so their addresses
+// are joined.
+func loadKnownHosts(path string) (map[string][]string, error) {
+	hosts, err := hostsfile.Parse(path)
+	if err != nil {
+		return nil, err
+	}
+	knownHosts := make(map[string][]string, len(hosts))
+	for _, name := range slices.Sorted(maps.Keys(hosts)) {
+		key := knownHostKey(name)
+		knownHosts[key] = append(knownHosts[key], hosts[name]...)
+	}
+	return knownHosts, nil
 }
 
 // ResolveWithSyscall resolves host to A and AAAA records using the operating
@@ -673,7 +696,7 @@ func (c *Client) queryMultiple(ctx context.Context, host string, requestTypes []
 
 	// integrate data with known hosts in case
 	if c.options.Hostsfile {
-		if ips, ok := c.knownHosts[host]; ok {
+		if ips, ok := c.knownHosts[knownHostKey(host)]; ok {
 			for _, ip := range ips {
 				if iputil.IsIPv4(ip) {
 					dnsdata.A = append(dnsdata.A, ip)
