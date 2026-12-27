@@ -6,6 +6,7 @@ import (
 	"encoding/base64"
 	"encoding/json"
 	"errors"
+	"fmt"
 	"io"
 	"net/http"
 
@@ -52,10 +53,14 @@ func (c *Client) QueryWithJsonAPI(r Resolver, name string, question QuestionType
 	if err != nil {
 		return nil, err
 	}
-	defer func() { _ = resp.Body.Close() }()
-
 	if resp.Body == nil {
 		return nil, errors.New("empty response body")
+	}
+	defer func() { _ = resp.Body.Close() }()
+
+	if resp.StatusCode < http.StatusOK || resp.StatusCode >= http.StatusMultipleChoices {
+		_, _ = io.Copy(io.Discard, resp.Body)
+		return nil, fmt.Errorf("unexpected HTTP status %s", resp.Status)
 	}
 
 	var response Response
@@ -120,10 +125,14 @@ func (c *Client) QueryWithDOHMsgContext(ctx context.Context, method Method, r Re
 	if err != nil {
 		return nil, err
 	}
-	defer func() { _ = resp.Body.Close() }()
-
 	if resp.Body == nil {
 		return nil, errors.New("empty response body")
+	}
+	defer func() { _ = resp.Body.Close() }()
+
+	if resp.StatusCode < http.StatusOK || resp.StatusCode >= http.StatusMultipleChoices {
+		_, _ = io.Copy(io.Discard, resp.Body)
+		return nil, fmt.Errorf("unexpected HTTP status %s", resp.Status)
 	}
 
 	respBodyBytes, err := io.ReadAll(resp.Body)
