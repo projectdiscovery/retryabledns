@@ -940,7 +940,7 @@ func (c *Client) QueryParallel(host string, requestType uint16, resolvers []stri
 // from the root servers. Besides its reply's answer, each step's NS lists the
 // name servers that the reply referred to.
 func (c *Client) Trace(host string, requestType uint16, maxrecursion int) (*TraceData, error) {
-	var tracedata TraceData
+	tracedata := TraceData{Host: host}
 	host = dns.CanonicalName(host)
 	msg := dns.Msg{}
 	msg.SetQuestion(host, requestType)
